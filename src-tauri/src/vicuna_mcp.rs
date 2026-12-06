@@ -506,7 +506,7 @@ fn manage_sessions_schema() -> Value {
     json!({
         "name": MANAGE_SESSIONS_TOOL,
         "title": "Manage worker sessions",
-        "description": "Manage Vicuna Work sessions. Lead sessions can use all actions; non-lead sessions may use `set_workspace` (own session), `send`/`create` (with Message other sessions), and remote `servers`/`list`/`status`/`send`/`create` (with Use sessions on other servers + Read/Message). Actions: `list` (same filters as `list_sessions`), `create` (new worker), `send` (prompt a session), `stop`, `delete` (user confirms; local only), `archive`/`unarchive`, `status` (state + reply tail), `set_workspace` (idle target, or own session for next turn), `permissions` (lead only), `servers` (saved remote servers). When `report: true` is active, the target's reply arrives automatically when its turn ends — end your turn instead of polling.",
+        "description": "Manage Vicuna Work sessions. Lead sessions can use all actions; non-lead sessions may use `set_workspace` (own session), `list`/`status` (with Read other sessions), `send`/`create` (with Message other sessions), and remote `servers`/`list`/`status`/`send`/`create` (with Use sessions on other servers + Read/Message). Actions: `list` (same filters as `list_sessions`), `create` (new worker), `send` (prompt a session), `stop`, `delete` (user confirms; local only), `archive`/`unarchive`, `status` (state + reply tail), `set_workspace` (idle target, or own session for next turn), `permissions` (lead only), `servers` (saved remote servers). When `report: true` is active, the target's reply arrives automatically when its turn ends — end your turn instead of polling.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -571,14 +571,23 @@ async fn manage_sessions(target: &Target, args: &Value, client_gone: impl std::f
     if own && target.session_id.is_none() {
         return text_result("This turn has no Vicuna session, so there is nothing to move.", true);
     }
-    let messaging = matches!(action.as_str(), "send" | "create") && may_message(&target.session_id).await;
-    if !remote && !can_manage_sessions_action(turn.lead.load(Ordering::Relaxed), own, &action, messaging) {
-        return text_result("manage_sessions only works in the user's lead session. The user can make a session the lead from its sidebar menu (Make lead).", true);
-    }
+    let is_lead = turn.lead.load(Ordering::Relaxed);
     let read_target = if action == "list" { "__all__" } else { sid };
     let reads_other = action == "list" || action == "status";
-    if !remote && reads_other && !may_read_other(Some(target), read_target).await {
-        return text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true);
+    if !remote && reads_other {
+        if !may_read_other(Some(target), read_target).await {
+            return text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true);
+        }
+    } else if !remote {
+        let messaging = matches!(action.as_str(), "send" | "create") && may_message(&target.session_id).await;
+        if !can_manage_sessions_action(is_lead, own, &action, false, messaging) {
+            let msg = if matches!(action.as_str(), "send" | "create") {
+                format!("This session is not allowed to `{action}` other sessions (enable \"Message other sessions\" in Permissions… in the session menu, or make it the lead).")
+            } else {
+                format!("`manage_sessions` action `{action}` only works in the user's lead session. The user can make a session the lead from its sidebar menu (Make lead).")
+            };
+            return text_result(&msg, true);
+        }
     }
     if turn.stop.load(Ordering::Relaxed) {
         return text_result("The user stopped the turn; nothing was done.", true);
@@ -830,8 +839,11 @@ fn forwarded_session_args(args: &Value, action: &str, is_lead: bool, current_hop
     (forwarded, note)
 }
 
-fn can_manage_sessions_action(is_lead: bool, own: bool, action: &str, message_permission: bool) -> bool {
-    own || is_lead || (matches!(action, "send" | "create") && message_permission)
+fn can_manage_sessions_action(is_lead: bool, own: bool, action: &str, read_permission: bool, message_permission: bool) -> bool {
+    own
+        || is_lead
+        || (matches!(action, "list" | "status") && read_permission)
+        || (matches!(action, "send" | "create") && message_permission)
 }
 
 fn can_read_other(caller: Option<&str>, requested: &str, permission: Option<bool>) -> bool {
@@ -2781,15 +2793,19 @@ mod tests {
         assert_eq!(forwarded_session_args(&json!({"action":"send", "report":true}), "send", false, 0, DEFAULT_REPORT_HOPS).0["report"], true);
         assert_eq!(forwarded_session_args(&json!({"action":"send"}), "send", true, 0, DEFAULT_REPORT_HOPS).0["report"], true);
         assert_eq!(forwarded_session_args(&json!({"action":"stop", "report":true}), "stop", false, 0, DEFAULT_REPORT_HOPS), (json!({"action":"stop", "report":true}), None));
-        assert!(can_manage_sessions_action(false, false, "send", true));
-        assert!(!can_manage_sessions_action(false, false, "send", false));
-        assert!(can_manage_sessions_action(false, false, "create", true));
-        assert!(!can_manage_sessions_action(false, false, "create", false));
-        for action in ["stop", "delete", "archive", "unarchive", "status", "list"] {
-            assert!(!can_manage_sessions_action(false, false, action, true), "{action} stays lead-only");
-            assert!(can_manage_sessions_action(true, false, action, false), "lead keeps {action}");
+        assert!(can_manage_sessions_action(false, false, "send", false, true));
+        assert!(!can_manage_sessions_action(false, false, "send", false, false));
+        assert!(can_manage_sessions_action(false, false, "create", false, true));
+        assert!(!can_manage_sessions_action(false, false, "create", false, false));
+        assert!(can_manage_sessions_action(false, false, "list", true, false));
+        assert!(!can_manage_sessions_action(false, false, "list", false, true));
+        assert!(can_manage_sessions_action(false, false, "status", true, false));
+        assert!(!can_manage_sessions_action(false, false, "status", false, true));
+        for action in ["stop", "delete", "archive", "unarchive"] {
+            assert!(!can_manage_sessions_action(false, false, action, true, true), "{action} stays lead-only");
+            assert!(can_manage_sessions_action(true, false, action, false, false), "lead keeps {action}");
         }
-        assert!(can_manage_sessions_action(false, true, "set_workspace", false));
+        assert!(can_manage_sessions_action(false, true, "set_workspace", false, false));
     }
     use crate::ipc::InvokeResponseBody;
 
@@ -3273,8 +3289,8 @@ mod tests {
         let (ch, seen) = capture();
         let turn = Arc::new(TurnState::new());
         let reg = register(None, &ws(), Some("lead-1"), turn.clone(), ch).await.unwrap();
-        // not the lead: refused without bothering the window
-        let r = post(&reg.url, sess_call(json!({ "action": "list" }))).await.1.unwrap();
+        // not the lead: lead-only actions are refused without bothering the window
+        let r = post(&reg.url, sess_call(json!({ "action": "stop", "session_id": "other" }))).await.1.unwrap();
         assert_eq!(r["result"]["isError"], true);
         assert!(result_text(&r).contains("lead session"), "{}", result_text(&r));
         assert!(!seen.lock().unwrap().iter().any(|e| e["type"] == "sessioncontrol"));
