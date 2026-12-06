@@ -38,6 +38,8 @@ pub struct RecState {
     pub deferred: Vec<String>,
     /// lead session to report to when this turn ends
     pub report_to: Option<String>,
+    /// hop count carried back to `report_to` when this turn ends
+    pub report_hops: u32,
     /// the session was deleted mid-turn: stop writing
     pub gone: bool,
 }
@@ -100,6 +102,7 @@ pub struct LaunchParams {
     pub lead: bool,
     pub rec: Option<Recorder>,
     pub report_to: Option<String>,
+    pub report_hops: u32,
     pub(crate) mcp_selection: crate::mcp::SessionSelection,
     pub(crate) skills_enabled: Option<crate::skills::EnabledMap>,
 }
@@ -269,6 +272,7 @@ pub async fn launch(st: &Arc<BridgeState>, p: LaunchParams) -> Result<String, St
                 finishing: false,
                 deferred: Vec::new(),
                 report_to: p.report_to,
+                report_hops: p.report_hops,
                 gone: false,
             }));
             if let Ok(mut m) = st.recorders.lock() {
@@ -435,9 +439,9 @@ async fn finalize(st: Arc<BridgeState>, rs: Arc<Mutex<RecState>>, uuid: String, 
     while !turn.done.load(Ordering::Relaxed) && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (chat_id, reply, report_to, gone) = rs
+    let (chat_id, reply, report_to, report_hops, gone) = rs
         .lock()
-        .map(|g| (g.rec.chat_id.clone(), g.rec.last_reply(), g.report_to.clone(), g.gone))
+        .map(|g| (g.rec.chat_id.clone(), g.rec.last_reply(), g.report_to.clone(), g.report_hops, g.gone))
         .unwrap_or_default();
     if !gone && st.db.is_some() {
         // prompts queued after the engine's last round: run them next (an
@@ -452,16 +456,18 @@ async fn finalize(st: Arc<BridgeState>, rs: Arc<Mutex<RecState>>, uuid: String, 
                 .collect()
         };
         if !leftovers.is_empty() {
-            let woken = turn.report_woken.load(Ordering::Relaxed)
-                || leftovers.iter().any(|m| m["content"].as_str().is_some_and(persist::is_worker_done_message));
+            let mut hops = turn.report_hops.load(Ordering::Relaxed);
+            if leftovers.iter().any(|m| m["content"].as_str().is_some_and(persist::is_worker_done_message)) {
+                hops = hops.max(1);
+            }
             match start_server_turn(&st, &chat_id, leftovers, None).await {
-                Ok(_) if woken => mark_report_woken(&st, &chat_id),
+                Ok(_) if hops > 0 => mark_report_hops(&st, &chat_id, hops),
                 Ok(_) => {}
                 Err(e) => eprintln!("vicuna: queued prompts for {chat_id} not sent: {e}"),
             }
         }
         if let Some(lead) = report_to {
-            report_to_lead(&st, &chat_id, &lead, &reply, stopped).await;
+            report_to_lead(&st, &chat_id, &lead, &reply, stopped, report_hops.max(1)).await;
         }
         let wakes = turn.mcp_wakes.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
         if !wakes.is_empty() && !stopped {
@@ -481,7 +487,7 @@ async fn finalize(st: Arc<BridgeState>, rs: Arc<Mutex<RecState>>, uuid: String, 
     }
 }
 
-async fn report_to_lead(st: &Arc<BridgeState>, worker: &str, lead: &str, reply: &str, stopped: bool) {
+async fn report_to_lead(st: &Arc<BridgeState>, worker: &str, lead: &str, reply: &str, stopped: bool, hops: u32) {
     let Some(db) = &st.db else { return };
     let Ok(Some(w)) = crate::server_store::load_chat(db, worker).await else { return };
     let extra = parse_extra(&w);
@@ -492,25 +498,29 @@ async fn report_to_lead(st: &Arc<BridgeState>, worker: &str, lead: &str, reply: 
         "role": "user",
         "content": persist::worker_done_message(worker, &title, engine.id(), model.as_deref(), reply, stopped),
     });
-    deliver_report(st, lead, msg).await;
+    deliver_report(st, lead, msg, hops).await;
 }
 
-/// Flag the live turn of `chat_id` as woken by a report callback (see
-/// `TurnState::report_woken`).
-pub fn mark_report_woken(st: &BridgeState, chat_id: &str) {
+/// Record the chained report hop depth on `chat_id`'s live turn (see
+/// `TurnState::report_hops`).
+pub fn mark_report_hops(st: &BridgeState, chat_id: &str, hops: u32) {
+    if hops == 0 {
+        return;
+    }
     if let Some((_, turn)) = live_turn(st, chat_id) {
-        turn.report_woken.store(true, Ordering::Relaxed);
+        turn.report_hops.fetch_max(hops, Ordering::Relaxed);
     }
 }
 
 /// Deliver a report callback (local `report_to` or a remote watch) into the
-/// receiving session and mark the turn that takes it as report-woken.
-pub async fn deliver_report(st: &Arc<BridgeState>, lead: &str, msg: Value) {
+/// receiving session and record its report hop count on the receiving turn.
+pub async fn deliver_report(st: &Arc<BridgeState>, lead: &str, msg: Value, hops: u32) {
+    let hops = hops.max(1);
     // the lead may be mid-compaction in a window or briefly unavailable: retry
     for _ in 0..30 {
         match deliver(st, lead, msg.clone()).await {
             Ok(()) => {
-                mark_report_woken(st, lead);
+                mark_report_hops(st, lead, hops);
                 return;
             }
             Err(e) if e.contains("no longer exists") || e.contains("not a Work session") => {
@@ -675,7 +685,7 @@ pub async fn send_now(st: &Arc<BridgeState>, chat_id: &str) -> Result<usize, Str
 /// Start a turn the server decided on (no window involved): append the user
 /// message(s) and a placeholder to the stored session, then run it with the
 /// session's own harness/model (or the server's saved pick).
-pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: Vec<Value>, report_to: Option<String>) -> Result<String, String> {
+pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: Vec<Value>, report_to: Option<(String, u32)>) -> Result<String, String> {
     let _write = st.chat_lock.lock().await;
     if live_turn(st, chat_id).is_some() {
         return Err(format!("session {chat_id} already has a Work turn running"));
@@ -725,7 +735,8 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
             fresh_session,
             lead: extra.lead,
             rec: Some(rec),
-            report_to,
+            report_to: report_to.as_ref().map(|(lead, _)| lead.clone()),
+            report_hops: report_to.as_ref().map(|(_, hops)| *hops).unwrap_or(0),
             mcp_selection: extra.mcp,
             skills_enabled: None,
         },
@@ -736,14 +747,18 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
 /// Non-destructive lead actions run against the server database. User
 /// confirmation for delete remains with the connected window.
 async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &Value) -> Result<String, String> {
+    let next_hops = live_turn(st, lead_id)
+        .map(|(_, t)| t.report_hops.load(Ordering::Relaxed))
+        .unwrap_or(0)
+        .saturating_add(1);
     if action == "servers" || args.get("server").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
-        return super::remote_lead::control(st, lead_id, action, args).await;
+        return super::remote_lead::control(st, lead_id, action, args, next_hops).await;
     }
     let db = st.db.as_ref().ok_or("no server db")?;
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let report = args.get("report").and_then(Value::as_bool) != Some(false);
     if action == "create" {
-        let lead = crate::server_store::load_chat(db, lead_id).await?.ok_or("lead session no longer exists")?;
+        let lead = crate::server_store::load_chat(db, lead_id).await?.ok_or("calling session no longer exists")?;
         let requested = arg("engine");
         let engine = if requested.is_empty() { crate::work_engine::current_engine() }
             else { Engine::parse(&requested).ok_or("unknown engine")? };
@@ -757,9 +772,9 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
         let extra = json!({"engine":engine.id(), "workModel": if model.is_empty() {Value::Null} else {json!(model)}, "leadId":lead_id});
         crate::server_store::create_chat(db, &json!({"id":id,"title":title,"createdAt":now_ms(),"updatedAt":now_ms(),"mode":"work","workspace":ws,"extra":extra.to_string(),"messages":[]})).await?;
         if !msg.is_empty() {
-            start_server_turn(st, &id, vec![json!({"role":"user","content":msg})], report.then(|| lead_id.to_string())).await?;
+            start_server_turn(st, &id, vec![json!({"role":"user","content":msg})], report.then(|| (lead_id.to_string(), next_hops))).await?;
         }
-        return Ok(format!("Created \"{title}\" (session_id={id}, engine={}, workspace={ws}).{}", engine.id(), if !msg.is_empty() {" Its turn has started; its reply will reach the lead when it ends if reporting is enabled."} else {""}));
+        return Ok(format!("Created \"{title}\" (session_id={id}, engine={}, workspace={ws}).{}", engine.id(), if !msg.is_empty() && report {" Its turn has started; its reply will reach you when it ends."} else if !msg.is_empty() {" Its turn has started."} else {""}));
     }
     if action == "list" {
         let chats = crate::server_store::load_chats(db).await?;
@@ -812,13 +827,13 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
             if let Some((tid, turn)) = live_turn(st, &id) {
                 if report {
                     let recs: Vec<_> = st.recorders.lock().map(|m|m.values().cloned().collect()).unwrap_or_default();
-                    for rs in recs { if let Ok(mut r) = rs.lock() { if r.turn_id == tid {r.report_to = Some(lead_id.to_string());} } }
+                    for rs in recs { if let Ok(mut r) = rs.lock() { if r.turn_id == tid { r.report_to = Some(lead_id.to_string()); r.report_hops = next_hops; } } }
                 }
                 let from = sender_of(st, lead_id).await;
                 queue_into(st, &tid, &turn, uuid(), chat_message(&json!({"role":"user","content":msg})).ok_or("bad message")?, Some(from))?;
                 Ok(format!("Queued into session {id}."))
             } else {
-                start_server_turn(st,&id,vec![json!({"role":"user","content":msg})],report.then(||lead_id.to_string())).await?;
+                start_server_turn(st,&id,vec![json!({"role":"user","content":msg})],report.then(||(lead_id.to_string(), next_hops))).await?;
                 Ok(format!("Started a turn in {id}."))
             }
         }
@@ -1697,7 +1712,7 @@ mod tests {
         let tid = st.agent.next_turn(turn.clone());
         let rs = Arc::new(Mutex::new(RecState {
             rec: Recorder::new("chat", messages, 1, None, "opencode"),
-            turn_id: tid.clone(), finishing: false, deferred: vec![], report_to: None, gone: false,
+            turn_id: tid.clone(), finishing: false, deferred: vec![], report_to: None, report_hops: 0, gone: false,
         }));
         st.recorders.lock().unwrap().insert("channel".into(), rs.clone());
         st.session_turns.lock().unwrap().insert("chat".into(), (tid, "channel".into(), 1));
@@ -1955,13 +1970,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_delivery_marks_the_receiving_turn_report_woken() {
+    async fn report_delivery_records_report_hops_on_receiving_turn() {
         let (st, _, target_turn, dir) = recording().await;
-        assert!(!target_turn.report_woken.load(Ordering::Relaxed));
+        assert_eq!(target_turn.report_hops.load(Ordering::Relaxed), 0);
         let msg = json!({"role":"user","content":persist::worker_done_message("w","W","claude",None,"done",false)});
         assert!(persist::is_worker_done_message(msg["content"].as_str().unwrap()));
-        deliver_report(&st, "chat", msg).await;
-        assert!(target_turn.report_woken.load(Ordering::Relaxed));
+        deliver_report(&st, "chat", msg, 3).await;
+        assert_eq!(target_turn.report_hops.load(Ordering::Relaxed), 3);
         assert_eq!(target_turn.queue.lock().unwrap().len(), 1);
         st.db.as_ref().unwrap().close().await;
         std::fs::remove_dir_all(dir).unwrap();

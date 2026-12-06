@@ -3075,7 +3075,7 @@
     });
     return () => window.removeEventListener("keydown", onEscape, true);
   });
-  async function setSessionPermission(key: "read" | "message" | "remote", value: boolean) {
+  async function setSessionPermission(key: "read" | "message" | "remote" | "reportHops", value: boolean | number) {
     const id = permissionsFor;
     if (!id || permissionBusy) return;
     if (!serverPersist) {

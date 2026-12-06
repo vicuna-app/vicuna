@@ -499,31 +499,34 @@ async fn manage_schedule(target: &Target, args: &Value, client_gone: impl std::f
     }
 }
 
+// Keep every tool schema compact: ACP harnesses like Antigravity enforce an
+// eager MCP schema budget and silently evict oversized tools when other MCP
+// servers are enabled in the same session.
 fn manage_sessions_schema() -> Value {
     json!({
         "name": MANAGE_SESSIONS_TOOL,
-        "title": "Manage worker sessions (lead controls; permissioned send & remote read/send)",
-        "description": "Manage Vicuna Work sessions, each running its own harness (engine) and model. The user's lead session can delegate work; a non-lead session with the Message other sessions permission may use `send` (locally, or on another server with Use sessions on other servers). `report` on `send` defaults to true for the lead and to false for permissioned non-lead sessions, which may opt into `report: true` (locally and on other servers); a non-lead turn that was itself woken by a report callback cannot nest `report: true` (single-hop loop-breaker: it is downgraded to false). With `report: false` the target's reply is NOT pushed back automatically; use `schedule_wakeup` to follow up later. Other management actions remain lead-only, except `set_workspace` on your own session (works anywhere) and remote `servers`/`list`/`status` (see Other servers below). Actions: `list` (sessions with status, engine/model, workspace, last activity, lead/worker relation and pending questions; archived sessions are hidden unless `include_archived: true`, then tagged `[archived]`; same filters as `list_sessions`), `create` (new worker session: `workspace` defaults to yours, optional `title`, `engine`, `model`, and `message` to start it right away), `send` (`session_id` + `message`: starts a turn, or is queued into the running one; `report` sends the worker's reply back to you when its turn ends, default true for lead calls and false for permissioned non-lead calls, which may pass true), `stop` (`session_id`: stop its running turn), `delete` (`session_id`: remove the session; the user must confirm it in the app, a refusal is final), `archive` / `unarchive` (`session_id`: hide the session from the sidebar or bring it back, no confirm; nothing is deleted or stopped, and `list` hides them unless `include_archived: true`), `status` (`session_id`: running state and the tail of its last reply; use `read_session` for full history), `set_workspace` (`workspace`: absolute folder; omit `session_id` to move your own session, which works in any session and applies from your next turn; another session must be idle), and `permissions` (lead only: inspect or set another session's `read` and `allow_message` booleans). Other servers: with this session's \"Use sessions on other servers\" permission, any session can list saved servers (`servers`), list or inspect remote sessions (`list`/`status` with Read other sessions), and message remote sessions (`send` with Message other sessions; non-lead `send` defaults to `report: false` and may opt into `report: true`). The lead can also pass `server` to `create` (needs `workspace`, an absolute folder on that machine), `stop`, `archive` and `unarchive` there; replies of reported remote workers reach the lead the same way. Deleting remote sessions is not allowed. When a worker you created or messaged finishes a turn with reporting enabled, its reply reaches you as a message automatically, so after delegating, end your turn instead of polling.",
+        "title": "Manage worker sessions",
+        "description": "Manage Vicuna Work sessions. Lead sessions can use all actions; non-lead sessions may use `set_workspace` (own session), `send`/`create` (with Message other sessions), and remote `servers`/`list`/`status`/`send`/`create` (with Use sessions on other servers + Read/Message). Actions: `list` (same filters as `list_sessions`), `create` (new worker), `send` (prompt a session), `stop`, `delete` (user confirms; local only), `archive`/`unarchive`, `status` (state + reply tail), `set_workspace` (idle target, or own session for next turn), `permissions` (lead only), `servers` (saved remote servers). When `report: true` is active, the target's reply arrives automatically when its turn ends — end your turn instead of polling.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "create", "send", "stop", "delete", "archive", "unarchive", "status", "set_workspace", "permissions", "servers"] },
-                "server": { "type": "string", "description": "Run the action on another Vicuna server the user saved (its name; see `servers`). Needs this session's \"Use sessions on other servers\" permission (plus Read/Message permissions for non-lead `list`/`status`/`send`, or the lead role for `create`/`stop`/`archive`/`unarchive`)." },
-                "read": { "type": "boolean", "description": "permissions: allow reading other sessions' histories/state." },
-                "allow_message": { "type": "boolean", "description": "permissions: allow sending messages to other sessions." },
-                "include_archived": { "type": "boolean", "description": "list: include archived sessions, tagged [archived] (default false)." },
-                "status": { "type": "string", "enum": ["running", "idle", "any"], "description": "list: only running or idle sessions." },
-                "sort": { "type": "string", "enum": ["recent", "created", "title"], "description": "list: order (default recent = last activity, newest first)." },
-                "since": { "type": "string", "description": "list: only sessions active since then: `2h`, `3d`, `2026-11-19 14:30` (local) or epoch ms." },
+                "server": { "type": "string", "description": "Saved remote Vicuna server name (see `servers`). Needs Use sessions on other servers (+ Read/Message for non-lead, or lead for stop/archive/unarchive)." },
+                "read": { "type": "boolean", "description": "permissions: allow reading other sessions." },
+                "allow_message": { "type": "boolean", "description": "permissions: allow messaging and creating other sessions." },
+                "include_archived": { "type": "boolean", "description": "list: include archived sessions (default false)." },
+                "status": { "type": "string", "enum": ["running", "idle", "any"], "description": "list: filter by running or idle." },
+                "sort": { "type": "string", "enum": ["recent", "created", "title"], "description": "list: order (default recent)." },
+                "since": { "type": "string", "description": "list: active since `2h`, `3d`, `YYYY-MM-DD HH:MM`, or epoch ms." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "list: max rows (default 20)." },
                 "offset": { "type": "integer", "minimum": 0, "description": "list: rows to skip." },
-                "session_id": { "type": "string", "description": "Target session (send/stop/delete/archive/unarchive/status/set_workspace/permissions; set_workspace defaults to your own)." },
-                "title": { "type": "string", "description": "create: sidebar title for the worker." },
-                "workspace": { "type": "string", "description": "create: absolute workspace folder (default: the lead's). set_workspace: the new folder (required)." },
-                "engine": { "type": "string", "description": "create: harness, e.g. claude, codex, opencode, fx, agy, pi (default: the user's current pick). See `list` for installed ones." },
-                "model": { "type": "string", "description": "create: that engine's model id (default: the engine's default)." },
-                "message": { "type": "string", "description": "create/send: the prompt for the worker." },
-                "report": { "type": "boolean", "description": "create/send: send the target's reply back to you when its turn ends. Default true for lead calls; false for non-lead send, which may pass true (local or remote) unless this turn was woken by a report callback (single-hop loop-breaker). With false, nothing is pushed back: use `schedule_wakeup` to follow up." }
+                "session_id": { "type": "string", "description": "Target session (omit on set_workspace to move your own)." },
+                "title": { "type": "string", "description": "create: sidebar title." },
+                "workspace": { "type": "string", "description": "create: absolute folder (default: caller's; required on remote). set_workspace: new folder." },
+                "engine": { "type": "string", "description": "create: harness (claude, codex, opencode, fx, agy, pi)." },
+                "model": { "type": "string", "description": "create: model id for the engine." },
+                "message": { "type": "string", "description": "create/send: prompt for the target session." },
+                "report": { "type": "boolean", "description": "create/send: push target's reply back when done. Defaults true for lead, false for non-lead (may pass true up to the session's report-hop limit, default 5). With false, use `schedule_wakeup` to follow up." }
             },
             "required": ["action"]
         }
@@ -550,7 +553,7 @@ async fn manage_sessions(target: &Target, args: &Value, client_gone: impl std::f
         } else {
             false
         };
-        let message_perm = if remote_perm && action == "send" {
+        let message_perm = if remote_perm && matches!(action.as_str(), "send" | "create") {
             may_message(&target.session_id).await
         } else {
             false
@@ -568,7 +571,7 @@ async fn manage_sessions(target: &Target, args: &Value, client_gone: impl std::f
     if own && target.session_id.is_none() {
         return text_result("This turn has no Vicuna session, so there is nothing to move.", true);
     }
-    let messaging = action == "send" && may_message(&target.session_id).await;
+    let messaging = matches!(action.as_str(), "send" | "create") && may_message(&target.session_id).await;
     if !remote && !can_manage_sessions_action(turn.lead.load(Ordering::Relaxed), own, &action, messaging) {
         return text_result("manage_sessions only works in the user's lead session. The user can make a session the lead from its sidebar menu (Make lead).", true);
     }
@@ -606,8 +609,19 @@ async fn manage_sessions(target: &Target, args: &Value, client_gone: impl std::f
         "create" | "send" => 120,
         _ => 60,
     };
+    let max_hops = if turn.lead.load(Ordering::Relaxed) {
+        MAX_REPORT_HOPS
+    } else if matches!(action.as_str(), "send" | "create") {
+        report_hops_limit(&target.session_id).await
+    } else {
+        DEFAULT_REPORT_HOPS
+    };
     let (forwarded_args, report_note) = forwarded_session_args(
-        args, &action, turn.lead.load(Ordering::Relaxed), turn.report_woken.load(Ordering::Relaxed),
+        args,
+        &action,
+        turn.lead.load(Ordering::Relaxed),
+        turn.report_hops.load(Ordering::Relaxed),
+        max_hops,
     );
     if target.on_event.send(WorkAgentEvent::SessionControl { req_id: req_id.clone(), action, args: forwarded_args }).is_err() {
         turn.stop.store(true, Ordering::Relaxed);
@@ -649,7 +663,7 @@ fn is_remote_call(tool: &str, args: &Value) -> bool {
 }
 
 const REMOTE_READ_DENIED: &str = "Reading sessions on other servers needs this session's \"Use sessions on other servers\" permission (Permissions… in the session menu).";
-const REMOTE_SEND_DENIED: &str = "Messaging sessions on other servers needs this session's \"Use sessions on other servers\" and \"Message other sessions\" permissions (Permissions… in the session menu).";
+const REMOTE_SEND_DENIED: &str = "Messaging or creating sessions on other servers needs this session's \"Use sessions on other servers\" and \"Message other sessions\" permissions (Permissions… in the session menu).";
 const REMOTE_MANAGE_DENIED: &str = "Managing sessions on other servers needs the lead session with the \"Use sessions on other servers\" permission (Permissions… in the session menu).";
 const READ_OTHER_DENIED: &str = "This session is not allowed to read other sessions (Permissions… in the session menu).";
 
@@ -686,7 +700,7 @@ fn remote_session_decision(
                 Ok(())
             }
         }
-        "send" => {
+        "send" | "create" => {
             if has_session && remote_perm && (lead || message_perm) {
                 Ok(())
             } else {
@@ -744,47 +758,80 @@ async fn may_message(session_id: &Option<String>) -> bool {
     session_permission_in(&pool, id, "message").await
 }
 
+pub const DEFAULT_REPORT_HOPS: u32 = 5;
+pub const MAX_REPORT_HOPS: u32 = 50;
+
+async fn report_hops_limit(session_id: &Option<String>) -> u32 {
+    let Some(id) = session_id.as_deref() else { return DEFAULT_REPORT_HOPS };
+    let Ok(pool) = db_pool().await else { return DEFAULT_REPORT_HOPS };
+    let Ok(Some(row)) = sqlx::query("SELECT extra FROM chats WHERE id = ?").bind(id).fetch_optional(&pool).await else {
+        return DEFAULT_REPORT_HOPS;
+    };
+    let extra = row
+        .try_get::<Option<String>, _>("extra")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    effective_report_hops(&extra)
+}
+
+fn effective_report_hops(extra: &Value) -> u32 {
+    extra
+        .pointer("/permissions/reportHops")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(MAX_REPORT_HOPS as u64) as u32)
+        .unwrap_or(DEFAULT_REPORT_HOPS)
+}
+
 fn can_manage_permissions(is_lead: bool) -> bool { is_lead }
 
 /// `report: false` sends: the reply is never pushed back on its own.
 const REPORT_OFF_HINT: &str = "Reporting is off (`report: false`): the target's reply will not be sent back to you automatically. To follow up later, call `schedule_wakeup` and check it with `status`/`read_session`.";
-const REPORT_LOOP_BREAKER: &str = "Loop-breaker: this turn was woken by a report callback, so nested `report: true` is disabled for non-lead sessions to prevent reply loops; the send went out with `report: false`.";
 
-/// The `report` a `send` actually runs with. Lead: default true. Non-lead
-/// (already permission-gated): default false, may opt into true unless this
-/// turn was itself woken by a report callback (single-hop loop-breaker).
-/// Returns (report, loop_breaker_applied).
-fn effective_report(args: &Value, is_lead: bool, report_woken: bool) -> (bool, bool) {
+/// The `report` a `send` or `create` actually runs with. Lead: default true,
+/// unlimited hops. Non-lead (already permission-gated): default false, may opt
+/// into true while `current_hops < max_hops`.
+/// Returns (report, hop_limit_applied).
+fn effective_report(args: &Value, is_lead: bool, current_hops: u32, max_hops: u32) -> (bool, bool) {
     let asked = args.get("report").and_then(Value::as_bool);
     if is_lead {
         return (asked != Some(false), false);
     }
     match asked {
-        Some(true) if report_woken => (false, true),
+        Some(true) if current_hops >= max_hops => (false, true),
         Some(true) => (true, false),
         _ => (false, false),
     }
 }
 
-/// Args handed to the session controller (`report` made explicit on `send`)
-/// plus the note to append to a successful result.
-fn forwarded_session_args(args: &Value, action: &str, is_lead: bool, report_woken: bool) -> (Value, Option<String>) {
+/// Args handed to the session controller (`report` made explicit on `send` and
+/// `create`) plus the note to append to a successful result.
+fn forwarded_session_args(args: &Value, action: &str, is_lead: bool, current_hops: u32, max_hops: u32) -> (Value, Option<String>) {
     let mut forwarded = args.clone();
-    if action != "send" {
+    if !matches!(action, "send" | "create") {
         return (forwarded, None);
     }
-    let (report, broke) = effective_report(args, is_lead, report_woken);
+    let (report, broke) = effective_report(args, is_lead, current_hops, max_hops);
     forwarded["report"] = json!(report);
-    let note = match (report, broke) {
-        (true, _) => None,
-        (false, true) => Some(format!("{REPORT_LOOP_BREAKER} {REPORT_OFF_HINT}")),
-        (false, false) => Some(REPORT_OFF_HINT.to_string()),
+    let starts_turn = action == "send"
+        || args.get("message").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty());
+    let note = if !starts_turn {
+        None
+    } else {
+        match (report, broke) {
+            (true, _) => None,
+            (false, true) => Some(format!(
+                "Loop-breaker: this non-lead session reached its report-hop limit ({max_hops}), so `report: true` was downgraded to `report: false`. {REPORT_OFF_HINT}"
+            )),
+            (false, false) => Some(REPORT_OFF_HINT.to_string()),
+        }
     };
     (forwarded, note)
 }
 
 fn can_manage_sessions_action(is_lead: bool, own: bool, action: &str, message_permission: bool) -> bool {
-    own || is_lead || (action == "send" && message_permission)
+    own || is_lead || (matches!(action, "send" | "create") && message_permission)
 }
 
 fn can_read_other(caller: Option<&str>, requested: &str, permission: Option<bool>) -> bool {
@@ -2653,54 +2700,60 @@ mod tests {
 
     #[test]
     fn nonlead_send_report_defaults_off_with_wakeup_hint() {
-        let (fwd, note) = forwarded_session_args(&json!({"action":"send","session_id":"s","message":"m"}), "send", false, false);
+        let (fwd, note) = forwarded_session_args(&json!({"action":"send","session_id":"s","message":"m"}), "send", false, 0, DEFAULT_REPORT_HOPS);
         assert_eq!(fwd["report"], false);
         let note = note.unwrap();
         assert!(note.contains("schedule_wakeup") && note.contains("will not be sent back"), "{note}");
         assert!(!note.contains("Loop-breaker"));
+        // create with no message does not start a turn, so no wakeup hint
+        let (fwd, note) = forwarded_session_args(&json!({"action":"create","workspace":"/tmp"}), "create", false, 0, DEFAULT_REPORT_HOPS);
+        assert_eq!(fwd["report"], false);
+        assert_eq!(note, None);
     }
 
     #[test]
-    fn nonlead_send_may_opt_into_report_local_and_remote() {
-        for args in [
-            json!({"action":"send","session_id":"s","message":"m","report":true}),
-            json!({"action":"send","server":"VPS","session_id":"s","message":"m","report":true}),
+    fn nonlead_send_and_create_may_opt_into_report_within_hop_cap() {
+        for (action, args) in [
+            ("send", json!({"action":"send","session_id":"s","message":"m","report":true})),
+            ("send", json!({"action":"send","server":"VPS","session_id":"s","message":"m","report":true})),
+            ("create", json!({"action":"create","workspace":"/tmp","message":"review","report":true})),
         ] {
-            let (fwd, note) = forwarded_session_args(&args, "send", false, false);
+            let (fwd, note) = forwarded_session_args(&args, action, false, 4, 5);
             assert_eq!(fwd["report"], true, "{args}");
             assert_eq!(note, None, "{args}");
         }
     }
 
     #[test]
-    fn report_woken_nonlead_turn_cannot_nest_report_true() {
-        for args in [
-            json!({"action":"send","session_id":"s","message":"m","report":true}),
-            json!({"action":"send","server":"VPS","session_id":"s","message":"m","report":true}),
+    fn nonlead_report_stops_at_configured_hop_cap() {
+        for (action, args) in [
+            ("send", json!({"action":"send","session_id":"s","message":"m","report":true})),
+            ("send", json!({"action":"send","server":"VPS","session_id":"s","message":"m","report":true})),
+            ("create", json!({"action":"create","workspace":"/tmp","message":"review","report":true})),
         ] {
-            let (fwd, note) = forwarded_session_args(&args, "send", false, true);
+            let (fwd, note) = forwarded_session_args(&args, action, false, 5, 5);
             assert_eq!(fwd["report"], false, "downgraded: {args}");
             let note = note.unwrap();
-            assert!(note.contains("Loop-breaker") && note.contains("woken by a report callback"), "{note}");
+            assert!(note.contains("Loop-breaker") && note.contains("report-hop limit (5)"), "{note}");
             assert!(note.contains("schedule_wakeup"), "{note}");
         }
-        // a woken non-lead turn without report: true just gets the plain hint
-        let (_, note) = forwarded_session_args(&json!({"action":"send"}), "send", false, true);
+        // a hop-capped non-lead turn without report: true just gets the plain hint
+        let (_, note) = forwarded_session_args(&json!({"action":"send"}), "send", false, 5, 5);
         assert!(!note.unwrap().contains("Loop-breaker"));
     }
 
     #[test]
     fn report_woken_lead_still_delegates_with_report() {
-        assert_eq!(effective_report(&json!({}), true, true), (true, false));
-        assert_eq!(effective_report(&json!({"report":true}), true, true), (true, false));
-        let (fwd, note) = forwarded_session_args(&json!({"action":"send","server":"VPS","report":true}), "send", true, true);
+        assert_eq!(effective_report(&json!({}), true, 10, 5), (true, false));
+        assert_eq!(effective_report(&json!({"report":true}), true, 10, 5), (true, false));
+        let (fwd, note) = forwarded_session_args(&json!({"action":"send","server":"VPS","report":true}), "send", true, 10, 5);
         assert_eq!((fwd["report"].clone(), note), (json!(true), None));
     }
 
     #[test]
     fn explicit_report_false_gets_wakeup_hint() {
         for lead in [true, false] {
-            let (fwd, note) = forwarded_session_args(&json!({"action":"send","report":false}), "send", lead, false);
+            let (fwd, note) = forwarded_session_args(&json!({"action":"send","report":false}), "send", lead, 0, DEFAULT_REPORT_HOPS);
             assert_eq!(fwd["report"], false);
             assert!(note.unwrap().contains("schedule_wakeup"), "lead={lead}");
         }
@@ -2715,6 +2768,9 @@ mod tests {
         assert!(!effective_permission(&json!({"permissions":{"read":false}}), "read"));
         assert!(!effective_permission(&json!({"role":"lead"}), "remote"), "remote is opt-in, even for the lead");
         assert!(effective_permission(&json!({"role":"lead", "permissions":{"remote":true}}), "remote"));
+        assert_eq!(effective_report_hops(&json!({})), DEFAULT_REPORT_HOPS);
+        assert_eq!(effective_report_hops(&json!({"permissions":{"reportHops":8}})), 8);
+        assert_eq!(effective_report_hops(&json!({"permissions":{"reportHops":999}})), MAX_REPORT_HOPS);
         assert!(can_read_other(Some("same"), "same", None), "own session reads are unconditional");
         assert!(can_read_other(None, "other", None), "turns without a session id retain access");
         assert!(!can_read_other(Some("worker"), "other", None), "a missing permission row denies");
@@ -2722,12 +2778,14 @@ mod tests {
         assert!(can_read_other(Some("worker"), "other", Some(true)));
         assert!(can_manage_permissions(true));
         assert!(!can_manage_permissions(false));
-        assert_eq!(forwarded_session_args(&json!({"action":"send", "report":true}), "send", false, false).0["report"], true);
-        assert_eq!(forwarded_session_args(&json!({"action":"send"}), "send", true, false).0["report"], true);
-        assert_eq!(forwarded_session_args(&json!({"action":"stop", "report":true}), "stop", false, false), (json!({"action":"stop", "report":true}), None));
+        assert_eq!(forwarded_session_args(&json!({"action":"send", "report":true}), "send", false, 0, DEFAULT_REPORT_HOPS).0["report"], true);
+        assert_eq!(forwarded_session_args(&json!({"action":"send"}), "send", true, 0, DEFAULT_REPORT_HOPS).0["report"], true);
+        assert_eq!(forwarded_session_args(&json!({"action":"stop", "report":true}), "stop", false, 0, DEFAULT_REPORT_HOPS), (json!({"action":"stop", "report":true}), None));
         assert!(can_manage_sessions_action(false, false, "send", true));
         assert!(!can_manage_sessions_action(false, false, "send", false));
-        for action in ["create", "stop", "delete", "archive", "unarchive", "status", "list"] {
+        assert!(can_manage_sessions_action(false, false, "create", true));
+        assert!(!can_manage_sessions_action(false, false, "create", false));
+        for action in ["stop", "delete", "archive", "unarchive", "status", "list"] {
             assert!(!can_manage_sessions_action(false, false, action, true), "{action} stays lead-only");
             assert!(can_manage_sessions_action(true, false, action, false), "lead keeps {action}");
         }
@@ -2794,29 +2852,32 @@ mod tests {
 
     #[test]
     fn remote_session_decision_matrix() {
-        let lead_only = ["create", "stop", "archive", "unarchive", "delete", "set_workspace", "permissions"];
+        let lead_only = ["stop", "archive", "unarchive", "delete", "set_workspace", "permissions"];
 
-        // Non-lead with remote + message + read: servers/list/status/send allowed; lead-only blocked
+        // Non-lead with remote + message + read: servers/list/status/send/create allowed; lead-only blocked
         assert!(remote_session_decision(true, true, false, true, true, "servers").is_ok());
         assert!(remote_session_decision(true, true, false, true, true, "list").is_ok());
         assert!(remote_session_decision(true, true, false, true, true, "status").is_ok());
         assert!(remote_session_decision(true, true, false, true, true, "send").is_ok());
+        assert!(remote_session_decision(true, true, false, true, true, "create").is_ok());
         for action in lead_only {
             assert_eq!(remote_session_decision(true, true, false, true, true, action), Err(REMOTE_MANAGE_DENIED), "{action}");
         }
 
-        // Non-lead with remote + read only (no message): servers/list/status allowed; send & lead-only blocked
+        // Non-lead with remote + read only (no message): servers/list/status allowed; send/create & lead-only blocked
         assert!(remote_session_decision(true, true, false, true, false, "servers").is_ok());
         assert!(remote_session_decision(true, true, false, true, false, "list").is_ok());
         assert!(remote_session_decision(true, true, false, true, false, "status").is_ok());
         assert_eq!(remote_session_decision(true, true, false, true, false, "send"), Err(REMOTE_SEND_DENIED));
+        assert_eq!(remote_session_decision(true, true, false, true, false, "create"), Err(REMOTE_SEND_DENIED));
         for action in lead_only {
             assert_eq!(remote_session_decision(true, true, false, true, false, action), Err(REMOTE_MANAGE_DENIED), "{action}");
         }
 
-        // Non-lead with remote + message but read=false: servers & send allowed; list/status blocked
+        // Non-lead with remote + message but read=false: servers, send & create allowed; list/status blocked
         assert!(remote_session_decision(true, true, false, false, true, "servers").is_ok());
         assert!(remote_session_decision(true, true, false, false, true, "send").is_ok());
+        assert!(remote_session_decision(true, true, false, false, true, "create").is_ok());
         assert_eq!(remote_session_decision(true, true, false, false, true, "list"), Err(READ_OTHER_DENIED));
         assert_eq!(remote_session_decision(true, true, false, false, true, "status"), Err(READ_OTHER_DENIED));
 
@@ -2825,6 +2886,7 @@ mod tests {
             assert_eq!(remote_session_decision(true, false, false, true, true, action), Err(REMOTE_READ_DENIED), "{action}");
         }
         assert_eq!(remote_session_decision(true, false, false, true, true, "send"), Err(REMOTE_SEND_DENIED));
+        assert_eq!(remote_session_decision(true, false, false, true, true, "create"), Err(REMOTE_SEND_DENIED));
         for action in lead_only {
             assert_eq!(remote_session_decision(true, false, false, true, true, action), Err(REMOTE_MANAGE_DENIED), "{action}");
         }
@@ -2834,6 +2896,7 @@ mod tests {
             assert_eq!(remote_session_decision(true, false, true, true, true, action), Err(REMOTE_READ_DENIED), "{action}");
         }
         assert_eq!(remote_session_decision(true, false, true, true, true, "send"), Err(REMOTE_SEND_DENIED));
+        assert_eq!(remote_session_decision(true, false, true, true, true, "create"), Err(REMOTE_SEND_DENIED));
         for action in lead_only {
             assert_eq!(remote_session_decision(true, false, true, true, true, action), Err(REMOTE_MANAGE_DENIED), "{action}");
         }
@@ -2852,11 +2915,11 @@ mod tests {
 
         // Non-lead remote send may opt into report: true; server is preserved
         let remote = json!({"action": "send", "server": "Oracle VPS", "session_id": "s1", "message": "hi", "report": true});
-        let (fwd, note) = forwarded_session_args(&remote, "send", false, false);
+        let (fwd, note) = forwarded_session_args(&remote, "send", false, 0, DEFAULT_REPORT_HOPS);
         assert_eq!(fwd["report"], true);
         assert_eq!(fwd["server"], "Oracle VPS");
         assert_eq!(note, None);
-        let (fwd_lead, _) = forwarded_session_args(&remote, "send", true, false);
+        let (fwd_lead, _) = forwarded_session_args(&remote, "send", true, 0, DEFAULT_REPORT_HOPS);
         assert_eq!(fwd_lead["report"], true);
     }
 
@@ -2904,7 +2967,7 @@ mod tests {
                 (json!({"action": "list", "server": "Oracle VPS"}), REMOTE_READ_DENIED),
                 (json!({"action": "status", "server": "unknown", "session_id": "x"}), REMOTE_READ_DENIED),
                 (json!({"action": "send", "server": "Oracle VPS", "session_id": "x", "message": "hi"}), REMOTE_SEND_DENIED),
-                (json!({"action": "create", "server": "Oracle VPS", "workspace": "/tmp"}), REMOTE_MANAGE_DENIED),
+                (json!({"action": "create", "server": "Oracle VPS", "workspace": "/tmp"}), REMOTE_SEND_DENIED),
                 (json!({"action": "stop", "server": "Oracle VPS", "session_id": "x"}), REMOTE_MANAGE_DENIED),
                 (json!({"action": "archive", "server": "Oracle VPS", "session_id": "x"}), REMOTE_MANAGE_DENIED),
                 (json!({"action": "unarchive", "server": "Oracle VPS", "session_id": "x"}), REMOTE_MANAGE_DENIED),
@@ -2962,7 +3025,8 @@ mod tests {
         assert!(decide("worker-remote-msg", false, "list").await.is_ok());
         assert!(decide("worker-remote-msg", false, "status").await.is_ok());
         assert!(decide("worker-remote-msg", false, "send").await.is_ok());
-        assert_eq!(decide("worker-remote-msg", false, "create").await, Err(REMOTE_MANAGE_DENIED));
+        assert!(decide("worker-remote-msg", false, "create").await.is_ok());
+        assert_eq!(decide("worker-remote-msg", false, "stop").await, Err(REMOTE_MANAGE_DENIED));
         assert!(decide("ok", false, "servers").await.is_ok());
         assert!(decide("ok", false, "list").await.is_ok());
         assert_eq!(decide("ok", false, "send").await, Err(REMOTE_SEND_DENIED));
@@ -3365,6 +3429,10 @@ mod tests {
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["question"]));
         let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(names, vec![TOOL_NAME, GET_SESSION_TOOL, READ_SESSION_TOOL, READ_ATTACHMENT_TOOL, SHOW_IMAGE_TOOL, LIST_SESSIONS_TOOL, OVERVIEW_TOOL, SEARCH_TOOL, USAGE_TOOL, MANAGE_MCP_TOOL, MANAGE_SKILLS_TOOL, SCHEDULE_TOOL, MANAGE_SESSIONS_TOOL, MANAGE_SCHEDULE_TOOL]);
+        for tool in tools.as_array().unwrap() {
+            let bytes = serde_json::to_string(tool).unwrap().len();
+            assert!(bytes <= 3200, "tool {} schema is {} bytes (> 3200)", tool["name"], bytes);
+        }
         let properties = &tools.as_array().unwrap().iter()
             .find(|tool| tool["name"] == MANAGE_SKILLS_TOOL).unwrap()["inputSchema"]["properties"];
         for arg in [CALLER_ARG, "session_id", "query"] {

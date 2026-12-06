@@ -98,7 +98,7 @@ fn row_text(r: &Value) -> String {
 }
 
 /// Run one `manage_sessions` action on a remote server.
-pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &Value) -> Result<String, String> {
+pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &Value, next_hops: u32) -> Result<String, String> {
     let saved = servers::load();
     if action == "servers" {
         return Ok(servers_text(&saved));
@@ -125,7 +125,7 @@ pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &
             let row = cli(&entry, "create", json!({"workspace": ws, "title": arg("title"), "engine": arg("engine"), "model": arg("model"), "prompt": msg})).await?;
             let id = row["id"].as_str().unwrap_or("").to_string();
             let watching = !msg.is_empty() && report;
-            if watching { watch(st, Watch { server: entry.id.clone(), session: id.clone(), lead: lead_id.into() }); }
+            if watching { watch(st, Watch { server: entry.id.clone(), session: id.clone(), lead: lead_id.into(), hops: next_hops }); }
             Ok(format!("Created \"{}\" on {name} (server={name}, session_id={id}, engine={}, workspace={}).{}",
                 row["title"].as_str().unwrap_or(""), row["engine"].as_str().unwrap_or(""), row["workspace"].as_str().unwrap_or(""),
                 if watching { " Its turn has started; its reply will reach you when it ends." } else if !msg.is_empty() { " Its turn has started." } else { "" }))
@@ -141,7 +141,7 @@ pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &
                     if msg.is_empty() { return Err("`message` is required.".into()); }
                     let out = cli(&entry, "send", json!({"id": id, "text": msg})).await?;
                     let full = out["id"].as_str().unwrap_or(&id).to_string();
-                    if report { watch(st, Watch { server: entry.id.clone(), session: full.clone(), lead: lead_id.into() }); }
+                    if report { watch(st, Watch { server: entry.id.clone(), session: full.clone(), lead: lead_id.into(), hops: next_hops }); }
                     Ok(format!("{} session {full} on {name}.{}", if out["queued"] == true { "Queued into" } else { "Started a turn in" },
                         if report { " Its reply will reach you when the turn ends." } else { "" }))
                 }
@@ -270,11 +270,15 @@ pub async fn search(server: &str, query: &str, limit: i64) -> Result<String, Str
 
 // ---------- report watches ----------
 
+fn default_watch_hops() -> u32 { 1 }
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Watch {
     pub server: String,
     pub session: String,
     pub lead: String,
+    #[serde(default = "default_watch_hops")]
+    pub hops: u32,
 }
 
 fn watches_path() -> Option<PathBuf> {
@@ -299,6 +303,7 @@ fn watch(st: &Arc<BridgeState>, w: Watch) {
         let Ok(mut a) = active().lock() else { return };
         if let Some(old) = a.iter_mut().find(|x| x.server == w.server && x.session == w.session) {
             old.lead = w.lead.clone();
+            old.hops = w.hops;
             save(&a);
             return; // its task is already running and reads the lead fresh
         }
@@ -341,7 +346,9 @@ async fn run_watch(st: Arc<BridgeState>, w: Watch) {
         if !seen_running && n < START_GRACE_POLLS && s["messages"].as_array().and_then(|m| m.last()).map(|m| m["role"] == "user").unwrap_or(false) {
             continue; // turn not picked up yet
         }
-        let lead = active().lock().ok().and_then(|a| a.iter().find(|x| x.server == w.server && x.session == w.session).map(|x| x.lead.clone())).unwrap_or(w.lead.clone());
+        let (lead, hops) = active().lock().ok()
+            .and_then(|a| a.iter().find(|x| x.server == w.server && x.session == w.session).map(|x| (x.lead.clone(), x.hops)))
+            .unwrap_or((w.lead.clone(), w.hops));
         finish(&w);
         let title = format!("{} · {}", s["title"].as_str().unwrap_or(""), entry.name);
         let engine = s["engine"].as_str().unwrap_or("");
@@ -349,7 +356,7 @@ async fn run_watch(st: Arc<BridgeState>, w: Watch) {
         let text = persist::worker_done_message(&w.session, &title, engine, model, &last_reply(&s), false)
             + &format!("\n(This worker runs on server \"{}\"; pass server=\"{}\" to manage_sessions for it.)", entry.name, entry.name);
         let msg = json!({"role": "user", "content": text});
-        turns::deliver_report(&st, &lead, msg).await;
+        turns::deliver_report(&st, &lead, msg, hops).await;
         return;
     }
     finish(&w);
