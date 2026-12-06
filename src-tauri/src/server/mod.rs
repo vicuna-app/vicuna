@@ -391,6 +391,7 @@ async fn dispatch(
                     fresh_session: args.get("freshSession").and_then(|v| v.as_bool()).unwrap_or(false),
                     lead: args.get("lead").and_then(|v| v.as_bool()).unwrap_or(false),
                     report_to: rec.as_ref().and(arg_opt_str(args, "reportTo")),
+                    report_hops: 1,
                     mcp_selection: selection,
                     skills_enabled: crate::skills::selection(args),
                     rec,

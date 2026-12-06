@@ -70,12 +70,25 @@ export interface ChatExtra extends McpSelection {
   leadId?: string | null;
   pinned?: boolean;
   archived?: boolean;
-  permissions?: { read?: boolean; message?: boolean; remote?: boolean };
+  permissions?: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number };
+}
+
+export const DEFAULT_REPORT_HOPS = 5;
+export const MAX_REPORT_HOPS = 50;
+
+export function clampReportHops(n: unknown): number | undefined {
+  if (typeof n !== "number" || !Number.isFinite(n)) return undefined;
+  return Math.max(0, Math.min(MAX_REPORT_HOPS, Math.trunc(n)));
 }
 
 /** `remote` = session may access sessions on the user's saved servers (off unless granted). */
-export function sessionPermissions(extra: Partial<Pick<ChatExtra, "role" | "permissions">>): { read: boolean; message: boolean; remote: boolean } {
-  return { read: extra.permissions?.read ?? true, message: extra.permissions?.message ?? extra.role === "lead", remote: extra.permissions?.remote ?? false };
+export function sessionPermissions(extra: Partial<Pick<ChatExtra, "role" | "permissions">>): { read: boolean; message: boolean; remote: boolean; reportHops: number } {
+  return {
+    read: extra.permissions?.read ?? true,
+    message: extra.permissions?.message ?? extra.role === "lead",
+    remote: extra.permissions?.remote ?? false,
+    reportHops: clampReportHops(extra.permissions?.reportHops) ?? DEFAULT_REPORT_HOPS
+  };
 }
 
 /** persisted `extra` JSON column: per-session engine/model/lead/pin */
@@ -112,10 +125,12 @@ export function parseChatExtra(raw: unknown): ChatExtra {
   if (o.pinned === true) out.pinned = true;
   if (o.archived === true) out.archived = true;
   if (o.permissions && typeof o.permissions === "object") {
-    const permissions: { read?: boolean; message?: boolean; remote?: boolean } = {};
+    const permissions: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number } = {};
     if (typeof o.permissions.read === "boolean") permissions.read = o.permissions.read;
     if (typeof o.permissions.message === "boolean") permissions.message = o.permissions.message;
     if (typeof o.permissions.remote === "boolean") permissions.remote = o.permissions.remote;
+    const hops = clampReportHops(o.permissions.reportHops);
+    if (hops !== undefined) permissions.reportHops = hops;
     if (Object.keys(permissions).length) out.permissions = permissions;
   }
   if (o.mcpEnabled && typeof o.mcpEnabled === "object" && !Array.isArray(o.mcpEnabled)) {

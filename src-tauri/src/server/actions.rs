@@ -245,6 +245,9 @@ pub async fn dispatch(st: &Arc<BridgeState>, cmd: &str, args: &Value) -> Result<
                         extra["permissions"][k] = json!(b);
                     }
                 }
+                if let Some(n) = p.get("reportHops").and_then(Value::as_u64) {
+                    extra["permissions"]["reportHops"] = json!(n.min(crate::vicuna_mcp::MAX_REPORT_HOPS as u64));
+                }
             }
             let mut promoting_lead = false;
             let mut demoting_self = false;

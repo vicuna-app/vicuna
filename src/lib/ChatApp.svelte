@@ -1367,7 +1367,7 @@
         if (!ok) throw new Error(`"${c.title}" is busy (compacting or streaming) or has no workspace; try again shortly.`);
         if (report) reportIds.add(c.id);
         const acknowledgement = running ? `Queued into the running turn of "${c.title}".` : `Started a turn in "${c.title}".`;
-        return { ok: true, text: callerIsLead ? acknowledgement : `${acknowledgement} No reply will be sent back to this non-lead caller.` };
+        return { ok: true, text: report ? `${acknowledgement} Its reply will reach you when it ends.` : `${acknowledgement} No reply will be sent back automatically.` };
       }
       case "stop": {
         const c = target();
@@ -3075,7 +3075,7 @@
     });
     return () => window.removeEventListener("keydown", onEscape, true);
   });
-  async function setSessionPermission(key: "read" | "message" | "remote", value: boolean) {
+  async function setSessionPermission(key: "read" | "message" | "remote" | "reportHops", value: boolean | number) {
     const id = permissionsFor;
     if (!id || permissionBusy) return;
     if (!serverPersist) {
