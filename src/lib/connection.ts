@@ -15,7 +15,7 @@ type Listener = (s: ConnectionState) => void;
  *  (one can be a blip; each one already waited out a deadline). */
 export const POLL_FAILS_FOR_LOST = 2;
 export const PROBE_EVERY_MS = 4000;
-export const PROBE_TIMEOUT_MS = 5000;
+export const PROBE_TIMEOUT_MS = 10_000;
 
 let state: ConnectionState = { lost: false, stale: false, since: null };
 const listeners = new Set<Listener>();

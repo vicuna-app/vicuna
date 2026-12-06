@@ -12,7 +12,7 @@ export interface ServerSwitcherDeps {
   readonly clientVersion: string;
   /** the app's Settings → Update channel; server upgrades follow it */
   readonly updateChannel: "stable" | "dev";
-  readonly uiReady: boolean;
+  readonly ready: boolean;
   readonly flashNotice: (text: string, ttl?: number) => void;
   error: string | null;
 }
@@ -36,15 +36,21 @@ export function createServerSwitcherState(deps: ServerSwitcherDeps) {
   let srvLatest = $state<string | null>(null);
   let srvCanUpgrade = $state(false);
   let srvUpgrading = $state(false);
+  let srvInfoLoaded = false;
   let srvVersionChecked = false;
   const srvVersionSkew = $derived(!!srvVersion && srvVersion !== deps.clientVersion);
   // newer, or the Dev → Stable switch (a lower-sorting stable over a dev build)
   const srvUpgradeAvailable = $derived(!!srvLatest && !!srvVersion && offersUpdate(deps.updateChannel, srvLatest, srvVersion));
   const srvChannelSwitch = $derived(!!srvLatest && !!srvVersion && isChannelSwitch(deps.updateChannel, srvLatest, srvVersion));
+  function applyServerInfo(info: { version?: string; canUpgrade?: boolean } | null | undefined) {
+    if (!info) return;
+    srvVersion = info.version ?? null;
+    srvCanUpgrade = !!info.canUpgrade;
+    srvInfoLoaded = true;
+  }
   async function loadServerVersion() {
     const info = await invokeOrBridge<{ version?: string; canUpgrade?: boolean }>("server_info", {}).catch(() => null);
-    srvVersion = info?.version ?? null;
-    srvCanUpgrade = !!info?.canUpgrade;
+    applyServerInfo(info);
     if (!srvCanUpgrade) return;
     await checkServerLatest();
   }
@@ -58,9 +64,13 @@ export function createServerSwitcherState(deps: ServerSwitcherDeps) {
     if (req === latestReq) srvLatest = chk?.latest ?? null;
   }
   $effect(() => {
-    if (deps.onServer && deps.uiReady && !srvVersionChecked) {
+    if (deps.onServer && deps.ready && !srvVersionChecked) {
       srvVersionChecked = true;
-      void loadServerVersion();
+      if (srvInfoLoaded) {
+        if (srvCanUpgrade) void checkServerLatest();
+      } else {
+        void loadServerVersion();
+      }
     }
   });
   // switching Stable/Dev in Settings re-checks at once (no reload)
@@ -304,6 +314,7 @@ export function createServerSwitcherState(deps: ServerSwitcherDeps) {
     get srvVersionSkew() { return srvVersionSkew; },
     get srvUpgradeAvailable() { return srvUpgradeAvailable; },
     get srvChannelSwitch() { return srvChannelSwitch; },
+    applyServerInfo,
     loadServerVersion,
     get srvUpgradeStage() { return srvUpgradeStage; },
     set srvUpgradeStage(v) { srvUpgradeStage = v; },

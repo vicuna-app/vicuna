@@ -27,3 +27,14 @@ test("rows carry real indices and preview text past the offset", () => {
   assert.deepEqual(windowRows(msgs, 2, null), [{ i: 2, m: "c" }, { i: 3, m: "d" }]);
   assert.deepEqual(windowRows(msgs, 1, { offset: 2, messages: ["C", "D"] }), [{ i: 1, m: "b" }, { i: 2, m: "C" }, { i: 3, m: "D" }]);
 });
+
+test("compact partial chats (empty messages, total count) render their tail preview seamlessly", () => {
+  assert.equal(renderStart(100, null, true, 60), 80);
+  const preview = { offset: 60, messages: Array.from({ length: 40 }, (_, k) => `m${60 + k}`) };
+  const rows = windowRows<string>([], 80, preview, 100);
+  assert.equal(rows.length, 20);
+  assert.deepEqual(rows[0], { i: 80, m: "m80" });
+  assert.deepEqual(rows[19], { i: 99, m: "m99" });
+  // Indices before preview.offset with empty messages are skipped rather than emitting undefined
+  assert.deepEqual(windowRows<string>([], 58, { offset: 60, messages: ["m60"] }, 61), [{ i: 60, m: "m60" }]);
+});

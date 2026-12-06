@@ -6,7 +6,10 @@ import {
   NO_WORKSPACE_FILTER,
   NO_WORKSPACE_SENTINEL,
   compactWorkspaceLabel,
+  folderOptions,
   fullWorkspacePath,
+  groupByDate,
+  isPinnedRow,
   resolveDraftWorkspace,
   showWorkspaceBadge,
 } from "../src/lib/sidebar.ts";
@@ -134,4 +137,42 @@ test("fullWorkspacePath preserves materialized scratch paths and hides sentinels
     fullWorkspacePath("\\\\?\\UNC\\server\\share\\proj"),
     "\\server\\share\\proj"
   );
+});
+
+test("folderOptions, isPinnedRow, and groupByDate handle compact partial chats via messageCount", () => {
+  const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+  const compactWork: Chat = {
+    id: "c1",
+    title: "Compact work",
+    createdAt: now - 1000,
+    updatedAt: now - 1000,
+    messages: [],
+    partial: true,
+    messageCount: 12,
+    pinned: true,
+    mode: "work",
+    workspace: "/home/deck/repos/vicuna",
+  };
+  const compactEmpty: Chat = {
+    id: "c2",
+    title: "Empty draft",
+    createdAt: now - 2000,
+    updatedAt: now - 2000,
+    messages: [],
+    partial: true,
+    messageCount: 0,
+    pinned: true,
+    mode: "work",
+    workspace: "/home/deck/repos/empty",
+  };
+  assert.equal(isPinnedRow(compactWork), true);
+  assert.equal(isPinnedRow(compactEmpty), false);
+
+  const opts = folderOptions([compactWork, compactEmpty]);
+  assert.equal(opts.find((o) => o.key === ALL_FILTER)?.count, 1);
+  assert.equal(opts.some((o) => o.label === "vicuna" && o.count === 1), true);
+  assert.equal(opts.some((o) => o.label === "empty"), false);
+
+  const groups = groupByDate([compactWork, compactEmpty], now);
+  assert.deepEqual(groups.today.map((c) => c.id), ["c1"]);
 });

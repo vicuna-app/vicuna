@@ -17,6 +17,8 @@
     adoptServerChat,
     normalizeServerChat,
     loadServerChatList,
+    serverHasConditionalList,
+    chatMessageCount,
     serverSaveRow,
     serverSavesIdle,
     loadChats,
@@ -780,11 +782,12 @@
 
   // opencode-style run stats: "27m 48s", "8.1s" under a minute
   const activeChat = $derived(chats.find((c) => c.id === activeId) ?? null);
+  const activeMsgCount = $derived(chatMessageCount(activeChat));
   const activeSummaryIndex = $derived(latestSummaryIndex(activeChat?.messages ?? []));
   // composer reflects the starter toggle while starting (home or empty draft);
   // a thread with messages keeps its own mode
   const composerMode = $derived(
-    !activeChat || activeChat.messages.length === 0 ? pendingMode : (activeChat.mode ?? "chat")
+    !activeChat || activeMsgCount === 0 ? pendingMode : (activeChat.mode ?? "chat")
   );
   const queuedForActive = $derived(queuedMsgs.filter((q) => q.chatId === activeId));
   /** per-session liveness: several sessions can stream/work/compact at once */
@@ -856,12 +859,12 @@
   const activePreview = $derived(activeId != null ? (tailPreviews[activeId] ?? null) : null);
   const msgStart = $derived(
     activeChat
-      ? renderStart(activeChat.messages.length, windowStartFor?.id === activeId ? windowStartFor.start : null, !!activeChat.partial, activePreview?.offset ?? null)
+      ? renderStart(activeMsgCount, windowStartFor?.id === activeId ? windowStartFor.start : null, !!activeChat.partial, activePreview?.offset ?? null)
       : null,
   );
   /** skeleton only until something can be drawn */
   const showSkeleton = $derived(activeLoading && msgStart == null);
-  const msgRows = $derived(activeChat && msgStart != null ? windowRows(activeChat.messages, msgStart, activeChat.partial ? activePreview : null) : []);
+  const msgRows = $derived(activeChat && msgStart != null ? windowRows(activeChat.messages, msgStart, activeChat.partial ? activePreview : null, activeMsgCount) : []);
   const msgFloor = $derived(activeChat?.partial ? (activePreview?.offset ?? 0) : 0);
   const busy = $derived(isSessionBusy(activeId) || activeLoading || (activeId != null && liveHintIds.includes(activeId)));
   const activeStreaming = $derived(activeId != null && streamingIds.includes(activeId));
@@ -1112,9 +1115,12 @@
    *  session when the target is gone. A failure keeps the message in the
    *  list (flagged) so nothing is lost. */
   /** server mode: reload the server's Scheduled list (it delivers them) */
+  let scheduleRefreshing = false;
   async function refreshServerSchedule() {
-    await schedSync;
+    if (scheduleRefreshing) return;
+    scheduleRefreshing = true;
     try {
+      await schedSync;
       const list = await invokeOrBridge<ScheduledItem[]>("schedule_list", {});
       if (!Array.isArray(list)) return;
       schedSent.clear();
@@ -1122,6 +1128,8 @@
       if (JSON.stringify(list) !== JSON.stringify(scheduled)) scheduled = list;
     } catch {
       /* server unreachable: keep the list shown */
+    } finally {
+      scheduleRefreshing = false;
     }
   }
 
@@ -1444,6 +1452,7 @@
   }
 
   let lastScheduleTickAt = Date.now();
+  let lastHiddenPollAt = 0;
   function scheduleTick() {
     const now = Date.now();
     // A large wall-clock jump between 5 s ticks means the machine slept:
@@ -1453,6 +1462,15 @@
     lastScheduleTickAt = now;
     if (!ready) return;
     if (serverPersist) {
+      if (isRemoteServer()) {
+        // While lost, the connection probe handles recovery; onConnectionChange
+        // triggers an immediate resync as soon as the server answers again.
+        if (conn.lost) return;
+        if (document.visibilityState === "hidden") {
+          if (!woke && now - lastHiddenPollAt < 30_000) return;
+          lastHiddenPollAt = now;
+        }
+      }
       // the server sends scheduled messages and may start turns on its own
       // (follow-ups, worker reports, wake-ups): follow them and its list
       void reattachLiveWorkTurns({ resync: woke });
@@ -1485,7 +1503,7 @@
   }
   /** workspace the explorer panel shows: the thread's, else the pending one */
   const explorerRoot = $derived(
-    activeChat && activeChat.messages.length > 0 && (activeChat.mode ?? "chat") === "work"
+    activeChat && activeMsgCount > 0 && (activeChat.mode ?? "chat") === "work"
       ? (activeChat.workspace ?? pendingWorkspace)
       : pendingWorkspace
   );
@@ -2110,7 +2128,7 @@
     get onServer() { return onServer; },
     get clientVersion() { return clientVersion; },
     get updateChannel() { return appUpdate.updateChannel; },
-    get uiReady() { return uiReady; },
+    get ready() { return ready; },
     get flashNotice() { return flashNotice; },
     get error() { return error; },
     set error(v) { error = v; }
@@ -2971,7 +2989,7 @@
   // scoped (not "all"), keep that entry visible in Scope even with 0 sessions.
   const activeScopeWorkspace = $derived.by(() => {
     if (sessionFilterRaw === ALL_FILTER) return null;
-    const composerWs = (activeChat && activeChat.messages.length > 0 && activeChat.mode === "work"
+    const composerWs = (activeChat && activeMsgCount > 0 && activeChat.mode === "work"
       ? (activeChat.workspace ?? pendingWorkspace)
       : pendingWorkspace).trim();
     if (sessionFilterRaw === NO_WORKSPACE_FILTER) {
@@ -2994,7 +3012,7 @@
   const scopeTitle = $derived(folderRows.find((f) => f.key === sessionFilter)?.title ?? "");
   // pinned sessions sit above the date groups whatever the scope (the lead
   // stays in view); they are not repeated below
-  const archivedCount = $derived(chats.filter((c) => c.archived && c.messages.length > 0).length);
+  const archivedCount = $derived(chats.filter((c) => c.archived && chatMessageCount(c) > 0).length);
   const pinnedChats = $derived(listedChats.filter((c) => isPinnedRow(c)));
   const grouped = $derived(groupByDate(filterChats(listedChats.filter((c) => !isPinnedRow(c)), sessionFilter), Date.now()));
 
@@ -3228,6 +3246,7 @@
 
   $effect(() => {
     activeChat?.messages.length;
+    activePreview?.messages.length;
     scrollBottom();
   });
   function captureStreamSel(index: number): StreamSel | null {
@@ -3424,7 +3443,9 @@
   });
 
   function copyMessage(i: number) {
-    const m = activeChat?.messages[i];
+    const m = activeChat?.partial && activePreview && i >= activePreview.offset
+      ? (activePreview.messages[i - activePreview.offset] ?? activeChat.messages[i])
+      : activeChat?.messages[i];
     if (!m) return;
     const key = `${activeId}:${i}`;
     void copyText(m.content).then((ok) => {
@@ -4445,6 +4466,9 @@
       // prepending stays invisible until the first streamed token writes
       // through the proxy — the composer would look stuck on empty.
       const titleSrc = text || (images ? "Image" : (firstUploadName ?? "New session"));
+      const [initMcp, initSkills] = effectiveMode === "work"
+        ? await Promise.all([newMcpEnabled(mcp.homeMcpEnabled, mcp.mcpServers), newSessionSkills(homeSkillsEnabled)])
+        : [undefined, undefined];
       chat = {
         id: stagedId,
         title: titleSrc.slice(0, 32) + (titleSrc.length > 32 ? ".." : ""),
@@ -4455,8 +4479,8 @@
           { role: "assistant", content: "", thinking: "", model: selectedModel }
         ],
         mode: effectiveMode,
-        mcpEnabled: effectiveMode === "work" ? await newMcpEnabled(mcp.homeMcpEnabled) : undefined,
-        skillsEnabled: effectiveMode === "work" ? await newSessionSkills(homeSkillsEnabled) : undefined,
+        mcpEnabled: initMcp,
+        skillsEnabled: initSkills,
         workspace: effectiveMode === "work" ? workRoot : null
       };
       chats = [chat, ...chats];
@@ -5170,6 +5194,7 @@
   }
 
   async function newSessionSkills(draft?: SkillsEnabledMap) {
+    if (skillsLoaded) return newSkillSelection(skillDefinitions, draft);
     try {
       return newSkillSelection(await listSkills(), draft);
     } catch {
@@ -5218,7 +5243,16 @@
 
   // backend connection health (connection.ts): banner + Reload while lost
   let conn = $state<ConnectionState>({ lost: false, stale: false, since: null });
-  onMount(() => onConnectionChange((st) => (conn = { ...st })));
+  onMount(() =>
+    onConnectionChange((st) => {
+      const recovered = conn.lost && !st.lost;
+      conn = { ...st };
+      if (recovered && ready && serverPersist) {
+        void reattachLiveWorkTurns({ resync: true });
+        void refreshServerSchedule();
+      }
+    })
+  );
   function reloadWindow() {
     window.location.reload();
   }
@@ -6215,7 +6249,8 @@
    *  started a second engine process on the same session. */
   let reattaching = false;
   let pendingResync = false;
-  async function reattachLiveWorkTurns(opts?: { resync?: boolean }) {
+  let lastRemoteUnconditionalListAt = 0;
+  async function reattachLiveWorkTurns(opts?: { resync?: boolean; skipList?: boolean }) {
     if (serverPersist) {
       // one pass at a time (the 5 s tick and wake/gap hooks all call this);
       // if a resync arrives mid-pass, run one more pass with resync once done
@@ -6225,10 +6260,12 @@
       }
       reattaching = true;
       let resync = Boolean(opts?.resync);
+      let skipList = Boolean(opts?.skipList);
       try {
         do {
           pendingResync = false;
-          await reattachRecordedTurns({ resync });
+          await reattachRecordedTurns({ resync, skipList });
+          skipList = false;
           resync = pendingResync;
         } while (resync);
       } finally {
@@ -6258,7 +6295,7 @@
    *  the snapshot already holds every event up to now, so nothing doubles).
    *  Sessions the server created on its own (a scheduled send into a new
    *  session) are fetched first. */
-  async function reattachRecordedTurns(opts?: { resync?: boolean }) {
+  async function reattachRecordedTurns(opts?: { resync?: boolean; skipList?: boolean }) {
     // which turns are live comes first and is cheap: those sessions show as
     // running right away, before the list refresh and the attach
     const livePromise = liveWorkTurnsOrNull();
@@ -6279,28 +6316,37 @@
     liveHintIds = Object.keys(live).filter((id) => !workRunningIds.includes(id));
     try {
       await serverSavesIdle();
-      const rows = await loadServerChatList().catch(() => []);
-      for (const raw of rows) {
-        const local = chats.find((c) => c.id === raw.id);
-        if (workRunningIds.includes(raw.id) || serverChatFeeds.has(raw.id)) continue;
-        const base = local ? serverSaveRow(local)?.baseRev : null;
-        if (!local || (typeof raw.rev === "number" && typeof base === "number" && raw.rev > base)) {
-          if (local && !local.partial && raw.partial) {
-            // a full copy here stays full: fetch the new revision whole
-            const full = await invokeOrBridge<any>("chats_get", { id: raw.id, lazyImages: true }).catch(() => null);
-            if (!full || workRunningIds.includes(raw.id) || serverChatFeeds.has(raw.id)) continue;
-            const fresh = adoptServerChat(full);
-            withPreservedScroll(fresh.id, () => {
-              chats = chats.map((c) => c.id === fresh.id ? fresh : c);
-            });
-          } else {
-            const fresh = adoptServerChat(raw);
-            if (local) {
-              withPreservedScroll(fresh.id, () => {
-                chats = chats.map((c) => c.id === fresh.id ? fresh : c);
-              });
-            } else {
-              chats = [fresh, ...chats];
+      const now = Date.now();
+      const shouldList =
+        !opts?.skipList &&
+        !(isRemoteServer() && !serverHasConditionalList() && !opts?.resync && now - lastRemoteUnconditionalListAt < 30_000);
+      if (shouldList) {
+        const res = await loadServerChatList({ conditional: !opts?.resync }).catch(() => null);
+        if (res && !res.etag && isRemoteServer()) lastRemoteUnconditionalListAt = Date.now();
+        if (res && !res.unchanged && res.rows) {
+          for (const raw of res.rows) {
+            const local = chats.find((c) => c.id === raw.id);
+            if (workRunningIds.includes(raw.id) || serverChatFeeds.has(raw.id)) continue;
+            const base = local ? serverSaveRow(local)?.baseRev : null;
+            if (!local || (typeof raw.rev === "number" && typeof base === "number" && raw.rev > base)) {
+              if (local && !local.partial && raw.partial && raw.id === activeId) {
+                // the active full copy stays full: fetch its new revision whole
+                const full = await invokeOrBridge<any>("chats_get", { id: raw.id, lazyImages: true }).catch(() => null);
+                if (!full || workRunningIds.includes(raw.id) || serverChatFeeds.has(raw.id)) continue;
+                const fresh = adoptServerChat(full);
+                withPreservedScroll(fresh.id, () => {
+                  chats = chats.map((c) => c.id === fresh.id ? fresh : c);
+                });
+              } else {
+                const fresh = adoptServerChat(raw);
+                if (local) {
+                  withPreservedScroll(fresh.id, () => {
+                    chats = chats.map((c) => c.id === fresh.id ? fresh : c);
+                  });
+                } else {
+                  chats = [fresh, ...chats];
+                }
+              }
             }
           }
         }
@@ -6365,6 +6411,7 @@
     const messages = [...fresh.messages, ...local.messages.slice(fresh.messages.length)];
     Object.assign(local, fresh, { messages });
     delete local.partial;
+    delete local.messageCount;
     if (tailPreviews[local.id]) {
       const { [local.id]: _drop, ...rest } = tailPreviews;
       tailPreviews = rest;
@@ -6377,7 +6424,7 @@
   const tailLoads = new Set<string>();
   async function ensureTailPreview(chat: Chat) {
     const id = chat.id;
-    if (!chat.partial || chat.messages.length <= MESSAGE_PAGE || tailPreviews[id] || tailLoads.has(id)) return;
+    if (!chat.partial || chatMessageCount(chat) <= MESSAGE_PAGE || tailPreviews[id] || tailLoads.has(id)) return;
     tailLoads.add(id);
     try {
       const raw = await invokeOrBridge<any>("chats_get", { id, tail: TAIL_FETCH, lazyImages: true }).catch(() => null);
@@ -6394,7 +6441,7 @@
   }
 
   function scheduleHoverPrefetch(chat: Chat) {
-    if (!chat.partial) return;
+    if (!chat.partial || isRemoteServer()) return;
     if (hoverPrefetchTimer) clearTimeout(hoverPrefetchTimer);
     hoverPrefetchTimer = setTimeout(() => {
       hoverPrefetchTimer = null;
@@ -6410,7 +6457,7 @@
   }
 
   async function warmRecentPartialChats() {
-    if (!isServerBacked() || warmStarted || warmCancelled) return;
+    if (!isServerBacked() || isRemoteServer() || warmStarted || warmCancelled) return;
     warmStarted = true;
     // Wait for the active session (if any) to hydrate first so user-visible
     // content always gets first priority on the connection.
@@ -6436,8 +6483,17 @@
 
   $effect(() => {
     if (ready && activeChat?.partial) {
-      void ensureTailPreview(activeChat);
-      void ensureChatFull(activeChat);
+      const target = activeChat;
+      const id = target.id;
+      if (isRemoteServer() && chatMessageCount(target) > MESSAGE_PAGE && !tailPreviews[id]) {
+        void ensureTailPreview(target).then(() => {
+          const cur = chats.find((x) => x.id === id);
+          if (activeId === id && cur?.partial) void ensureChatFull(cur);
+        });
+      } else {
+        void ensureTailPreview(target);
+        void ensureChatFull(target);
+      }
     }
   });
   $effect(() => {
@@ -7616,8 +7672,9 @@
   });
 
   /** Server mode with a recording server: wire the store's save hooks and
-   *  move the Scheduled list onto the server. */
-  async function installServerSync() {
+   *  move the Scheduled list onto the server (in the background so startup
+   *  isn't blocked). */
+  function installServerSync() {
     // a live server turn is written by the server alone
     serverSync.skip = (id) => serverPersist && (workRunningIds.includes(id) || serverChatFeeds.has(id));
     // a refused save: the server has a newer copy (it recorded a turn while
@@ -7628,17 +7685,19 @@
       chats = chats.map((c) => byId.get(c.id) ?? c);
       flashNotice("A session changed on the server; showing its latest version.");
     };
-    // scheduled sends kept in this window's storage by older builds go up once
-    try {
-      const local = parseScheduled(localStorage.getItem(scheduleStoreKey()));
-      if (local.length) {
-        await invokeOrBridge("schedule_put", { items: local, tzOffsetMin: -new Date().getTimezoneOffset() });
-        localStorage.removeItem(scheduleStoreKey());
+    void (async () => {
+      // scheduled sends kept in this window's storage by older builds go up once
+      try {
+        const local = parseScheduled(localStorage.getItem(scheduleStoreKey()));
+        if (local.length) {
+          await invokeOrBridge("schedule_put", { items: local, tzOffsetMin: -new Date().getTimezoneOffset() });
+          localStorage.removeItem(scheduleStoreKey());
+        }
+      } catch {
+        /* keep them local; the server list below still loads */
       }
-    } catch {
-      /* keep them local; the server list below still loads */
-    }
-    await refreshServerSchedule();
+      await refreshServerSchedule();
+    })();
   }
 
   async function initApp() {
@@ -7671,6 +7730,18 @@
       // draw the window now; the session list follows
       loadingSince = Date.now();
       uiReady = true;
+      type StartupServerInfo = {
+        persist?: boolean;
+        chatTurns?: boolean;
+        sessionTools?: boolean;
+        home?: string;
+        version?: string;
+        canUpgrade?: boolean;
+        defaultWorkspace?: string | null;
+      };
+      const serverInfoPromise = isServerBacked()
+        ? invokeOrBridge<StartupServerInfo>("server_info", {}).catch(() => null)
+        : Promise.resolve(null);
       try {
         chats = await loadChats();
       } catch (e) {
@@ -7681,7 +7752,8 @@
         chatsLoaded = true;
       }
       if (isServerBacked() && !srv.srvLoadError) {
-        const info = await invokeOrBridge<{ persist?: boolean; chatTurns?: boolean; sessionTools?: boolean; home?: string }>("server_info", {}).catch(() => null);
+        const info = await serverInfoPromise;
+        srv.applyServerInfo(info);
         serverPersist = info?.persist === true;
         serverChatTurns = info?.chatTurns === true;
         serverSessionTools = info?.sessionTools === true;
@@ -7689,14 +7761,16 @@
           hostHomeDir = normalizeStoredWorkspace(info.home);
         }
         if (serverSessionTools) {
-          const workspace = await invokeOrBridge<string | null>("work_default_workspace", {}).catch(() => null);
+          const workspace = info && "defaultWorkspace" in info
+            ? (info.defaultWorkspace ?? null)
+            : await invokeOrBridge<string | null>("work_default_workspace", {}).catch(() => null);
           if (workspace) {
             defaultWorkspace = normalizeStoredWorkspace(workspace);
           }
           lastDefaultWorkspace = workspace ?? "";
         }
         setServerOllama(serverChatTurns);
-        if (serverPersist) await installServerSync();
+        if (serverPersist) installServerSync();
       }
       if (!hostHomeDir && ((isServerBacked() && !srv.srvLoadError) || await bridgeAvailable())) {
         const listing = await invokeOrBridge<{ path?: string; home?: string }>("fs_list_dirs", { path: null, hidden: false }).catch(() => null);
@@ -7723,8 +7797,8 @@
       const savedActive = await loadActiveChat();
       // empty drafts are never listed: drop any persisted from older
       // builds so a stale "New session" row can't linger in the sidebar
-      if (!serverSessionTools && chats.some((c) => c.messages.length === 0)) {
-        chats = chats.filter((c) => c.messages.length > 0);
+      if (!serverSessionTools && chats.some((c) => chatMessageCount(c) === 0)) {
+        chats = chats.filter((c) => chatMessageCount(c) > 0);
         save();
       }
       if (launchChatId && chats.some((c) => c.id === launchChatId)) {
@@ -7766,7 +7840,7 @@
       }
       const m = await loadModel();
       if (m) selectedModel = m;
-      await mcp.loadMcpServers();
+      void mcp.loadMcpServers();
     } catch (e) {
       console.error("storage load failed:", e);
     } finally {
@@ -7792,7 +7866,7 @@
       pending = null;
     }
     // reattach first: a restored run strip needs the live turn's bubble
-    void reattachLiveWorkTurns();
+    void reattachLiveWorkTurns({ skipList: true });
     if (pending && (!sessionId || sessionId === pending.chatId)) {
       const pc = chats.find((c) => c.id === pending!.chatId);
       const pm = pc?.messages[pending.index];
@@ -8214,7 +8288,7 @@
 
     {#if composerMode === "work"}
       <WorkHeader
-        metersOnly={!activeChat?.messages.length}
+        metersOnly={!activeMsgCount}
         sessionId={activeChat?.id}
         workspace={activeChat?.workspace}
         {workPathCopied}
@@ -8238,14 +8312,14 @@
       />
     {/if}
 
-    {#if !activeChat || activeChat.messages.length === 0}
+    {#if !activeChat || activeMsgCount === 0}
       <EmptyStarter
         {pendingMode}
         {composerMode}
         {workEngineInfo}
         {workEngineLabel}
-        onPickChat={() => { pendingMode = "chat"; writeLastMode(localStorage, "chat"); workspaceError = null; if (activeChat && activeChat.messages.length === 0) { activeChat.mode = "chat"; activeChat.workspace = null; } }}
-        onPickWork={() => { pendingMode = "work"; writeLastMode(localStorage, "work"); if (activeChat && activeChat.messages.length === 0) { activeChat.mode = "work"; activeChat.workspace = pendingWorkspace || null; } }}
+        onPickChat={() => { pendingMode = "chat"; writeLastMode(localStorage, "chat"); workspaceError = null; if (activeChat && activeMsgCount === 0) { activeChat.mode = "chat"; activeChat.workspace = null; } }}
+        onPickWork={() => { pendingMode = "work"; writeLastMode(localStorage, "work"); if (activeChat && activeMsgCount === 0) { activeChat.mode = "work"; activeChat.workspace = pendingWorkspace || null; } }}
         onSuggestion={useSuggestion}
       />
     {:else}
@@ -8385,7 +8459,7 @@
               {/if}
             </div></div>
           {:else}
-            {@const isLast = i === activeChat.messages.length - 1}
+            {@const isLast = i === activeMsgCount - 1}
             {@const thinkingActive = activeStreaming && isLast && !m.content && !continuing}
             {@const isWorkMsg = (activeChat?.mode ?? "chat") === "work"}
             <!-- work turns keep thinking collapsed between rounds, so the label
@@ -8619,7 +8693,7 @@
           onclick={jumpToBottom}
         >↓</button>
       {/if}
-      {#if activeChat?.mode === "work" && activeChat.messages.length > 0 && (!activeChat.workspace || workspaceEditing)}
+      {#if activeChat?.mode === "work" && activeMsgCount > 0 && (!activeChat.workspace || workspaceEditing)}
         <div class="work-composer-bar" data-testid="work-composer-bar">
           <span class="work-badge">Work</span>
           <input
@@ -8849,7 +8923,7 @@
                 <span class="mcp-dot" data-testid="skills-dot">{skillsEnabledCount}</span>
               {/if}
             </button>
-            {@const rawWsPath = activeChat && activeChat.messages.length > 0 && activeChat.mode === "work" ? (activeChat.workspace ?? pendingWorkspace) : pendingWorkspace}
+            {@const rawWsPath = activeChat && activeMsgCount > 0 && activeChat.mode === "work" ? (activeChat.workspace ?? pendingWorkspace) : pendingWorkspace}
             {@const wsIsNone = isNoWorkspacePath(rawWsPath)}
             {@const wsPath = wsIsNone ? "" : displayWorkspace(rawWsPath)}
             {@const wsName = wsPath.trim() ? (workspaceBase(wsPath) || wsPath.trim()) : ""}

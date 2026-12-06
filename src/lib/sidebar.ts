@@ -185,7 +185,7 @@ export function folderOptions(chats: Chat[], extraWorkspace?: string | null): Fo
   for (let i = 0; i < chats.length; i++) {
     const c = chats[i];
     // empty drafts never reach the list, so they must not mint an entry either
-    if (c.messages.length === 0) continue;
+    if (msgCount(c) === 0) continue;
     total++;
     const folder = folderOf(c);
     const key = folderOptionKey(folder);
@@ -307,8 +307,8 @@ export function visibleChats<T extends { id: string; archived?: boolean }>(chats
 /** Pinned section: pinned sessions that are not archived. Archiving keeps
  *  the pin flag, so unarchiving puts the session back in Pinned; while
  *  archived it lists in the date groups like any other session. */
-export function isPinnedRow(c: { pinned?: boolean; archived?: boolean; messages: unknown[] }): boolean {
-  return !!c.pinned && !c.archived && c.messages.length > 0;
+export function isPinnedRow(c: { pinned?: boolean; archived?: boolean; partial?: boolean; messageCount?: number; messages: unknown[] }): boolean {
+  return !!c.pinned && !c.archived && msgCount(c) > 0;
 }
 
 export interface SessionGroups {
@@ -330,7 +330,7 @@ export function groupByDate(chats: Chat[], now: number): SessionGroups {
   const weekAgo = now - 7 * 24 * 3600 * 1000;
   const groups: SessionGroups = { today: [], yesterday: [], week: [], older: [] };
   for (const c of [...chats].sort((a, b) => activityOf(b) - activityOf(a))) {
-    if (c.messages.length === 0) continue;
+    if (msgCount(c) === 0) continue;
     const t = activityOf(c);
     if (t >= startOfToday) groups.today.push(c);
     else if (t >= startOfYesterday) groups.yesterday.push(c);
@@ -344,4 +344,10 @@ export function groupByDate(chats: Chat[], now: number): SessionGroups {
  *  chatActivity in store.ts, kept local so this module stays import-free). */
 function activityOf(c: Chat): number {
   return typeof c.updatedAt === "number" ? c.updatedAt : c.createdAt;
+}
+
+/** Message count for both full and compact partial server rows (same rule as
+ *  chatMessageCount in store.ts, kept local so this module stays import-free). */
+function msgCount(c: { partial?: boolean; messageCount?: number; messages: unknown[] }): number {
+  return c.partial && typeof c.messageCount === "number" ? c.messageCount : c.messages.length;
 }
