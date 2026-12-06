@@ -1828,9 +1828,17 @@
   let accountRenameName = $state("");
   function startWorkAccountRename(acct: WorkAccountInfo) {
     accountAddFor = null;
+    accountSignInFor = null;
     accountError = null;
     accountRenameName = acct.label;
     accountRenameFor = accountRenameFor === acct.engine ? null : acct.engine;
+  }
+  function toggleWorkAccountCommand(acct: WorkAccountInfo) {
+    accountAddFor = null;
+    accountRenameFor = null;
+    accountError = null;
+    accountSignInCopied = false;
+    accountSignInFor = accountSignInFor?.engine === acct.engine ? null : acct;
   }
   /** Changes only the label: the account's folder and login stay, so no new sign-in. */
   async function renameWorkAccountRow() {
@@ -8968,10 +8976,11 @@
                           {@const base = baseEngineId(eng.id)}
                           {@const needsSignIn = !!acct && !acct.signedIn}
                           <div class="engine-opt-row {acct ? 'is-account' : ''}">
-                            <button class="engine-select-opt {eng.id === engineId(workEngineInfo) ? 'sel' : ''}" role="option" aria-selected={eng.id === engineId(workEngineInfo)} data-testid="work-engine-opt" data-engine={eng.id} disabled={!eng.installed} title={needsSignIn ? "Not signed in yet: click for the sign-in command" : eng.installed ? `${eng.label} ${eng.version ?? ""}`.trim() : (eng.missing ?? "not installed")} onclick={() => { if (!eng.installed) return; if (needsSignIn) { accountSignInCopied = false; accountSignInFor = accountSignInFor?.engine === acct.engine ? null : acct; return; } engineMenuOpen = false; void pickWorkEngine(eng.id); }}>{@render engineIcon(eng.id)}<span>{acct ? acct.label : eng.label}{eng.installed ? "" : " (not installed)"}</span>{#if !acct && enginesWithAccounts.has(eng.id)}<span class="engine-acct-tag" data-testid={`${base}-default-tag`} title={`Your default ${eng.label} login`}>Default</span>{/if}{#if needsSignIn}<span class="engine-signin-hint" data-testid={`${base}-account-signin-hint`}>Sign in →</span>{/if}{#if eng.id === engineId(workEngineInfo)}<svg class="engine-select-check" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3 3 7-7"/></svg>{/if}</button>
+                            <button class="engine-select-opt {eng.id === engineId(workEngineInfo) ? 'sel' : ''}" role="option" aria-selected={eng.id === engineId(workEngineInfo)} data-testid="work-engine-opt" data-engine={eng.id} disabled={!eng.installed} title={needsSignIn ? "Not signed in yet: click for the sign-in command" : eng.installed ? `${eng.label} ${eng.version ?? ""}`.trim() : (eng.missing ?? "not installed")} onclick={() => { if (!eng.installed) return; if (needsSignIn) { toggleWorkAccountCommand(acct); return; } engineMenuOpen = false; void pickWorkEngine(eng.id); }}>{@render engineIcon(eng.id)}<span>{acct ? acct.label : eng.label}{eng.installed ? "" : " (not installed)"}</span>{#if !acct && enginesWithAccounts.has(eng.id)}<span class="engine-acct-tag" data-testid={`${base}-default-tag`} title={`Your default ${eng.label} login`}>Default</span>{/if}{#if needsSignIn}<span class="engine-signin-hint" data-testid={`${base}-account-signin-hint`}>Sign in →</span>{/if}{#if eng.id === engineId(workEngineInfo)}<svg class="engine-select-check" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3 3 7-7"/></svg>{/if}</button>
                             {#if eng.installed && accountEngines.includes(eng.id)}
                               <button class="engine-acct-btn" data-testid={`${base}-account-add`} title={`Add another ${eng.label} account`} aria-label={`Add another ${eng.label} account`} onclick={() => { accountAddFor = accountAddFor === eng.id ? null : eng.id; accountRenameFor = null; accountAddName = ""; accountError = null; }}>+</button>
                             {:else if acct}
+                              <button class="engine-acct-btn {accountSignInFor?.engine === acct.engine ? 'active' : ''}" data-testid={`${base}-account-command`} data-account={acct.id} title={`Terminal command for ${acct.label}`} aria-label={`Terminal command for account ${acct.label}`} aria-expanded={accountSignInFor?.engine === acct.engine} onclick={() => toggleWorkAccountCommand(acct)}><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6.5 8l-4 3.5M8 11.5h5.5"/></svg></button>
                               <button class="engine-acct-btn" data-testid={`${base}-account-rename`} data-account={acct.id} title={`Rename ${acct.label} (keeps its sign-in)`} aria-label={`Rename account ${acct.label}`} onclick={() => startWorkAccountRename(acct)}><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M10.5 2.5l3 3L5 14H2v-3z"/></svg></button>
                               <button class="engine-acct-btn {accountRemoveArmed === acct.engine ? 'armed' : ''}" data-testid={`${base}-account-remove`} data-account={acct.id} title={accountRemoveArmed === acct.engine ? "Click again to remove (its login stays on disk)" : `Remove ${acct.label} from Vicuna`} aria-label={`Remove account ${acct.label}`} onclick={() => void removeWorkAccountRow(acct)}>{accountRemoveArmed === acct.engine ? "Remove?" : "−"}</button>
                             {/if}
@@ -8985,8 +8994,13 @@
                           {/if}
                           {#if acct && accountSignInFor?.engine === acct.engine}
                             <div class="engine-signin-card" data-testid={`${base}-signin-card`} use:revealCard>
-                              <p class="engine-signin-title">Sign in to <b>{accountSignInFor.label}</b></p>
-                              <p class="engine-signin-text">Run this in any terminal on {isRemoteServer() ? "the server" : "this computer"}, then sign in with the account you want to use.{#if base !== "agy" && /\$env:/.test(accountSignInFor.signInCommand)} Use a new PowerShell window for this command.{/if}</p>
+                              {#if needsSignIn}
+                                <p class="engine-signin-title">Sign in to <b>{accountSignInFor.label}</b></p>
+                                <p class="engine-signin-text">Run this in any terminal on {isRemoteServer() ? "the server" : "this computer"}, then sign in with the account you want to use.{#if base !== "agy" && /\$env:/.test(accountSignInFor.signInCommand)} Use a new PowerShell window for this command.{/if}</p>
+                              {:else}
+                                <p class="engine-signin-title">Terminal command for <b>{accountSignInFor.label}</b></p>
+                                <p class="engine-signin-text">Run this in any terminal on {isRemoteServer() ? "the server" : "this computer"} to open or re-authenticate this account.{#if base !== "agy" && /\$env:/.test(accountSignInFor.signInCommand)} Use a new PowerShell window for this command.{/if}</p>
+                              {/if}
                               <div class="engine-signin-cmd-wrap">
                                 <code class="engine-signin-cmd" data-testid={`${base}-signin-command`}>{accountSignInFor.signInCommand}</code>
                                 <button class="engine-signin-copy {accountSignInCopied ? 'done' : ''}" data-testid={`${base}-signin-copy`} title={accountSignInCopied ? "Copied" : "Copy command"} aria-label={accountSignInCopied ? "Copied" : "Copy command"} onclick={() => void copyWorkAccountSignIn()}>
@@ -8998,8 +9012,12 @@
                                 </button>
                               </div>
                               <div class="engine-signin-actions">
-                                <button class="mini-btn" data-testid={`${base}-signin-check`} onclick={() => void checkWorkAccountSignIn()}>I've signed in</button>
-                                <button class="mini-btn" data-testid={`${base}-signin-close`} onclick={() => (accountSignInFor = null)}>Later</button>
+                                {#if needsSignIn}
+                                  <button class="mini-btn" data-testid={`${base}-signin-check`} onclick={() => void checkWorkAccountSignIn()}>I've signed in</button>
+                                  <button class="mini-btn" data-testid={`${base}-signin-close`} onclick={() => (accountSignInFor = null)}>Later</button>
+                                {:else}
+                                  <button class="mini-btn" data-testid={`${base}-signin-close`} onclick={() => (accountSignInFor = null)}>Close</button>
+                                {/if}
                               </div>
                             </div>
                           {/if}
@@ -10126,7 +10144,7 @@
   .engine-acct-btn { flex: none; min-width: 26px; height: 26px; padding: 0 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 15px; line-height: 1; cursor: pointer; opacity: .65; }
   .engine-acct-tag { flex: none !important; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
   .engine-acct-btn svg { display: block; margin: auto; }
-  .engine-acct-btn:hover { opacity: 1; background: var(--hover); color: var(--text); }
+  .engine-acct-btn:hover, .engine-acct-btn.active { opacity: 1; background: var(--hover); color: var(--text); }
   .engine-acct-btn.armed { opacity: 1; font-size: 11px; color: #e5484d; border-color: color-mix(in srgb, #e5484d 50%, transparent); }
   .engine-signin-hint { flex: none !important; font-size: 11px; color: var(--accent); }
   .engine-acct-form { display: flex; gap: 6px; padding: 4px 6px 6px 28px; }
