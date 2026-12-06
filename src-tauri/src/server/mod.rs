@@ -735,20 +735,27 @@ async fn dispatch(
             Ok(serde_json::Value::Null)
         }
         // ----- server mode (desktop "Connect to server") -----
-        "server_info" => Ok(serde_json::json!({
-            "app": "vicuna",
-            "name": server_name(),
-            "version": crate::version::vicuna_version(),
-            "os": std::env::consts::OS,
-            "home": std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default(),
-            "chats": st.db.is_some(),
-            // records Work turns itself + per-chat revisions (server_turns.rs)
-            "persist": st.db.is_some(),
-            "chatTurns": st.db.is_some(),
-            "sessionTools": st.db.is_some(),
-            "chatsList": st.db.is_some(),
-            "canUpgrade": self_upgrade::can_upgrade(),
-        })),
+        "server_info" => {
+            let default_workspace = match st.db.as_ref() {
+                Some(db) => crate::server_store::meta_get(db, "pref_default_workspace").await.ok().flatten(),
+                None => None,
+            };
+            Ok(serde_json::json!({
+                "app": "vicuna",
+                "name": server_name(),
+                "version": crate::version::vicuna_version(),
+                "os": std::env::consts::OS,
+                "home": std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default(),
+                "chats": st.db.is_some(),
+                // records Work turns itself + per-chat revisions (server_turns.rs)
+                "persist": st.db.is_some(),
+                "chatTurns": st.db.is_some(),
+                "sessionTools": st.db.is_some(),
+                "chatsList": st.db.is_some(),
+                "canUpgrade": self_upgrade::can_upgrade(),
+                "defaultWorkspace": default_workspace,
+            }))
+        }
         "server_upgrade_check" => self_upgrade::check(self_upgrade::Channel::from_arg(args.get("channel"))).await,
         "server_upgrade" => self_upgrade::start(self_upgrade::Channel::from_arg(args.get("channel"))),
         "server_upgrade_status" => self_upgrade::status(),
@@ -762,6 +769,19 @@ async fn dispatch(
         }
         "chats_list" => {
             let db = st.db.as_ref().ok_or("This bridge stores no chats (run `vicuna serve`).")?;
+            let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
+            if compact {
+                let mut chats = crate::server_store::load_chat_list_compact(db).await?;
+                for chat in chats.as_array_mut().into_iter().flatten() {
+                    st.redo_history.decorate(chat);
+                }
+                let etag = crate::server_store::list_etag(&chats);
+                let if_none_match = args.get("ifNoneMatch").and_then(|v| v.as_str());
+                if if_none_match == Some(etag.as_str()) {
+                    return Ok(serde_json::json!({ "unchanged": true, "etag": etag }));
+                }
+                return Ok(serde_json::json!({ "chats": chats, "etag": etag }));
+            }
             let mut chats = crate::server_store::load_chat_list(db).await?;
             for chat in chats.as_array_mut().into_iter().flatten() {
                 st.redo_history.decorate(chat);
@@ -2182,5 +2202,112 @@ mod web_route_tests {
         assert_eq!(body["events"], serde_json::json!([]));
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "missing reader poll must not wait");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn chats_list_compact_etag_legacy_and_server_info_default_workspace() {
+        let dir = std::env::temp_dir().join(format!("vicuna-server-compact-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("vicuna.db");
+        let pool = crate::server_store::open(&db_path).await.unwrap();
+        crate::server_store::meta_put(&pool, "pref_default_workspace", "/tmp/demo-ws")
+            .await
+            .unwrap();
+        let seed = serde_json::json!([{
+            "id": "s1",
+            "title": "Demo",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "mode": "work",
+            "workspace": "/tmp/demo-ws",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello there" }
+            ]
+        }]);
+        crate::server_store::merge_json(&pool, &seed, vec![], &Default::default())
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let bound = bind(&Config {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            token: Some("t0k".into()),
+            db: Some(db_path),
+            ..Default::default()
+        })
+        .await
+        .expect("bind");
+        let base = format!("http://{}", bound.addr);
+        let task = tokio::spawn(bound.serve());
+        let c = reqwest::Client::new();
+
+        // server_info includes defaultWorkspace
+        let info: serde_json::Value = c
+            .post(format!("{base}/invoke"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "cmd": "server_info", "args": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info["ok"], true);
+        assert_eq!(info["data"]["defaultWorkspace"], "/tmp/demo-ws");
+
+        // compact chats_list returns { chats, etag } with empty messages + messageCount
+        let compact: serde_json::Value = c
+            .post(format!("{base}/invoke"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "cmd": "chats_list", "args": { "compact": true } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(compact["ok"], true);
+        let etag = compact["data"]["etag"].as_str().unwrap().to_string();
+        assert_eq!(etag.len(), 24);
+        assert_eq!(compact["data"]["chats"][0]["id"], "s1");
+        assert_eq!(compact["data"]["chats"][0]["partial"], true);
+        assert_eq!(compact["data"]["chats"][0]["messageCount"], 2);
+        assert_eq!(compact["data"]["chats"][0]["messages"].as_array().unwrap().len(), 0);
+
+        // conditional chats_list with matching ifNoneMatch returns { unchanged: true, etag }
+        let unchanged: serde_json::Value = c
+            .post(format!("{base}/invoke"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "cmd": "chats_list", "args": { "compact": true, "ifNoneMatch": etag } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unchanged["ok"], true);
+        assert_eq!(unchanged["data"]["unchanged"], true);
+        assert_eq!(unchanged["data"]["etag"], etag);
+        assert!(unchanged["data"].get("chats").is_none());
+
+        // legacy chats_list {} still returns preview array with messages
+        let legacy: serde_json::Value = c
+            .post(format!("{base}/invoke"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "cmd": "chats_list", "args": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(legacy["ok"], true);
+        assert_eq!(legacy["data"][0]["id"], "s1");
+        assert_eq!(legacy["data"][0]["messages"].as_array().unwrap().len(), 2);
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

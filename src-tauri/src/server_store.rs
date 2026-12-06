@@ -160,7 +160,7 @@ pub const LIST_PREVIEW_CHARS: i64 = 240;
 pub async fn load_chat_list(pool: &SqlitePool) -> Result<Value, String> {
     let mut out = load_chats_with_queries(
         pool,
-        &format!("SELECT {CHAT_COLS} FROM chats ORDER BY COALESCE(updated_at, created_at) DESC"),
+        &format!("SELECT {CHAT_COLS} FROM chats ORDER BY COALESCE(updated_at, created_at) DESC, id ASC"),
         &format!(
             "SELECT chat_id, role, substr(content, 1, {LIST_PREVIEW_CHARS}) AS content, model, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared FROM messages ORDER BY chat_id, idx"
         ),
@@ -170,6 +170,45 @@ pub async fn load_chat_list(pool: &SqlitePool) -> Result<Value, String> {
         c["partial"] = json!(true);
     }
     Ok(out)
+}
+
+/// Compact chat list for sidebar rendering: chat headers plus message count
+/// from the covering index `idx_messages_chat`, without scanning `messages`
+/// pages or returning message bodies.
+pub async fn load_chat_list_compact(pool: &SqlitePool) -> Result<Value, String> {
+    let sql = format!(
+        "SELECT {CHAT_COLS}, (SELECT COUNT(*) FROM messages m WHERE m.chat_id = chats.id) AS msg_count \
+         FROM chats ORDER BY COALESCE(updated_at, created_at) DESC, id ASC"
+    );
+    let rows = sqlx::query(&sql)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("load compact chat list: {e}"))?;
+    Ok(Value::Array(
+        rows.iter()
+            .map(|r| {
+                let mut obj = chat_json(r, Vec::new());
+                let msg_count: i64 = r.try_get("msg_count").unwrap_or(0);
+                obj["partial"] = json!(true);
+                obj["messageCount"] = json!(msg_count);
+                obj
+            })
+            .collect(),
+    ))
+}
+
+/// Short deterministic ETag (first 12 bytes of SHA-256 hex) for a serialized
+/// chat list response so polling clients can skip unchanged downloads.
+pub fn list_etag(chats: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(chats).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Read pre-server desktop history without migrating the original database.
@@ -1260,6 +1299,53 @@ mod tests {
         assert_eq!(ct["rev"], 1, "kept session is untouched");
 
         assert!(clear_other_leads(&pool, "next").await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_chat_list_compact_returns_counts_without_messages_and_stable_etag() {
+        let dir = std::env::temp_dir().join(format!("vicuna-server-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = open(&dir.join("vicuna.db")).await.unwrap();
+        let mut a = row("a", "Chat A", &[("user", "hello"), ("assistant", "world")]);
+        a["createdAt"] = json!(100);
+        a["updatedAt"] = json!(200);
+        let mut b = row("b", "Chat B", &[("user", "only one")]);
+        b["createdAt"] = json!(100);
+        b["updatedAt"] = json!(200);
+        let mut empty = row("c", "Empty", &[]);
+        empty["createdAt"] = json!(50);
+        empty["updatedAt"] = json!(50);
+        merge_chats(&pool, parse_rows(&json!([b, a, empty])).unwrap(), vec![], &Default::default())
+            .await
+            .unwrap();
+
+        let compact = load_chat_list_compact(&pool).await.unwrap();
+        let arr = compact.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        // Tiebreaker `id ASC` orders `a` before `b` when updated_at matches
+        assert_eq!(arr[0]["id"], "a");
+        assert_eq!(arr[0]["partial"], true);
+        assert_eq!(arr[0]["messageCount"], 2);
+        assert_eq!(arr[0]["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(arr[1]["id"], "b");
+        assert_eq!(arr[1]["messageCount"], 1);
+        assert_eq!(arr[2]["id"], "c");
+        assert_eq!(arr[2]["messageCount"], 0);
+
+        let etag1 = list_etag(&compact);
+        assert_eq!(etag1.len(), 24);
+        assert_eq!(etag1, list_etag(&load_chat_list_compact(&pool).await.unwrap()));
+
+        // Mutating a chat changes the ETag
+        let mut a2 = row("a", "Chat A renamed", &[("user", "hello"), ("assistant", "world")]);
+        a2["baseRev"] = json!(1);
+        merge_chats(&pool, parse_rows(&json!([a2])).unwrap(), vec![], &Default::default())
+            .await
+            .unwrap();
+        let etag2 = list_etag(&load_chat_list_compact(&pool).await.unwrap());
+        assert_ne!(etag1, etag2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -25,11 +25,19 @@ export function earlierStart(start: number, floor = 0): number {
 }
 
 /** The rows to draw: index + message, preview text past the offset. */
-export function windowRows<M>(messages: M[], start: number, preview: TailPreview<M> | null): { i: number; m: M }[] {
+export function windowRows<M>(
+  messages: M[],
+  start: number,
+  preview: TailPreview<M> | null,
+  total = messages.length
+): { i: number; m: M }[] {
+  const end = preview
+    ? Math.max(messages.length, total, preview.offset + preview.messages.length)
+    : Math.max(messages.length, total);
   const rows: { i: number; m: M }[] = [];
-  for (let i = start; i < messages.length; i++) {
+  for (let i = start; i < end; i++) {
     const m = preview && i >= preview.offset ? (preview.messages[i - preview.offset] ?? messages[i]) : messages[i];
-    rows.push({ i, m });
+    if (m !== undefined) rows.push({ i, m });
   }
   return rows;
 }

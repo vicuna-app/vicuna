@@ -67,7 +67,7 @@ test("ChatApp shares WorkHeader between the empty Work starter and an active Wor
   const end = chatApp.indexOf("/>", start);
   const usage = chatApp.slice(start, end);
   assert.ok(chatApp.slice(0, start).trimEnd().endsWith('{#if composerMode === "work"}'));
-  assert.ok(usage.includes("metersOnly={!activeChat?.messages.length}"));
+  assert.ok(usage.includes("metersOnly={!activeMsgCount}"));
   assert.ok(usage.includes("sessionId={activeChat?.id}"));
   assert.ok(workHeader.includes("{#if !metersOnly}"), "empty Work hides the session-specific controls");
 });

@@ -19,10 +19,13 @@ export interface Chat extends ChatExtra {
    *  sessions — readers fall back to createdAt via chatActivity(). */
   updatedAt?: number;
   messages: ChatMsg[];
-  /** Server list copy (`chats_list`): message text is a short preview, with
-   *  no thinking or images. Never saved; the window swaps in the full copy
-   *  (`chats_get`) when the session is opened or written to. */
+  /** Server list copy (`chats_list`): message text is a short preview (or
+   *  omitted in compact mode with `messageCount`), with no thinking or images.
+   *  Never saved; the window swaps in the full copy (`chats_get`) when the
+   *  session is opened or written to. */
   partial?: boolean;
+  /** Total message count for compact `chats_list` rows where `messages` is empty. */
+  messageCount?: number;
   forkedFrom?: { id: string; title: string } | null;
   /** index of the last forked message; the note renders right after it */
   forkFromIndex?: number | null;
@@ -52,6 +55,8 @@ export interface Chat extends ChatExtra {
 
 export { chatExtraJson, parseChatExtra } from "./leadSessions";
 import { chatExtraJson, parseChatExtra, type ChatExtra } from "./leadSessions";
+export { chatMessageCount, parseServerChatListResponse, type ServerChatListResult } from "./chatList";
+import { parseServerChatListResponse, type ServerChatListResult } from "./chatList";
 
 /** effective sidebar time: last user message, falling back to creation
  *  for sessions that predate updatedAt. */
@@ -617,6 +622,7 @@ export function normalizeServerChat(c: any): Chat {
     goal: typeof c.goal === "string" ? c.goal : null,
     canRedo: c.canRedo === true,
     ...(c.partial === true ? { partial: true } : {}),
+    ...(c.partial === true && typeof c.messageCount === "number" ? { messageCount: c.messageCount } : {}),
     ...parseChatExtra(c.extra),
     messages: (Array.isArray(c.messages) ? c.messages : []).map((m: any) => ({
       role: m.role as ChatMsg["role"],
@@ -656,18 +662,36 @@ export function serverSavesIdle(): Promise<void> {
   return serverBackendApi ? serverBackendApi.idle() : Promise.resolve();
 }
 
-/** The server's session list. Servers with `chats_list` send light copies
- *  (message previews, `partial: true`); older ones only have the full
- *  `chats_load`. */
-export async function loadServerChatList(): Promise<any[]> {
+let lastServerListEtag: string | null = null;
+let serverSupportsConditionalList = false;
+
+/** True once the server has answered a compact `chats_list` with an `etag`. */
+export function serverHasConditionalList(): boolean {
+  return serverSupportsConditionalList;
+}
+
+/** The server's session list. Servers with compact `chats_list` send headers +
+ *  counts plus an `etag` so unchanged polls return `{ unchanged: true }`;
+ *  older servers ignore `compact` and answer with preview arrays or fall back
+ *  to `chats_load`. */
+export async function loadServerChatList(opts?: { conditional?: boolean }): Promise<ServerChatListResult> {
+  const args: Record<string, unknown> = { compact: true };
+  if (opts?.conditional && lastServerListEtag) args.ifNoneMatch = lastServerListEtag;
   let raw: unknown;
   try {
-    raw = await invokeOrBridge<any[]>("chats_list", {});
+    raw = await invokeOrBridge<unknown>("chats_list", args);
   } catch (e) {
     if (!/unknown bridge command/i.test(String((e as any)?.message ?? e))) throw e;
     raw = await invokeOrBridge<any[]>("chats_load", {});
   }
-  return Array.isArray(raw) ? raw : [];
+  const parsed = parseServerChatListResponse(raw);
+  if (parsed.etag) {
+    lastServerListEtag = parsed.etag;
+    serverSupportsConditionalList = true;
+  } else if (!parsed.unchanged) {
+    lastServerListEtag = null;
+  }
+  return parsed;
 }
 
 /** `keyScope`: the remote server id that scopes this window's local keys
@@ -754,11 +778,11 @@ function createServerBackend(keyScope: string | null): Backend {
   const ls = (base: string) => (keyScope ? serverKey(base, keyScope) : base);
   return {
     async loadChats(): Promise<Chat[]> {
-      const [raw, cached] = await Promise.all([loadServerChatList(), readCachedChats(cacheScope)]);
+      const [{ rows }, cached] = await Promise.all([loadServerChatList(), readCachedChats(cacheScope)]);
       // what the server already has: the first save sends nothing unchanged
       sent.clear();
       revs.clear();
-      const chats: Chat[] = (Array.isArray(raw) ? raw : []).map((c: any) => {
+      const chats: Chat[] = (Array.isArray(rows) ? rows : []).map((c: any) => {
         const { row } = resolveCachedChatRow(c, cached);
         return adopt(row);
       });

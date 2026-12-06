@@ -1,4 +1,4 @@
-import { type McpEnabledMap, listMcpServers, resolveMcpEnabled } from "./mcp";
+import { type McpEnabledMap, type McpServerConfig, listMcpServers, resolveMcpEnabled } from "./mcp";
 import { createReleaseNotesPreview, fetchGithubReleaseNotesMetadata, APP_UPDATE_RELEASES_URL } from "./appUpdate";
 import { type OpenRouterKeyInfo, formatUsd } from "./openrouter";
 import { type ServerChatHit } from "./bridge";
@@ -43,8 +43,8 @@ export interface LaterAsk {
   images: string[];
 }
 
-export async function newMcpEnabled(draft?: McpEnabledMap): Promise<McpEnabledMap> {
-  const defaults = await listMcpServers();
+export async function newMcpEnabled(draft?: McpEnabledMap, cached?: McpServerConfig[]): Promise<McpEnabledMap> {
+  const defaults = cached && cached.length > 0 ? cached : await listMcpServers();
   return resolveMcpEnabled(defaults, { mcpEnabled: draft });
 }
 

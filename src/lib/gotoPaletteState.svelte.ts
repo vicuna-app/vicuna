@@ -1,7 +1,7 @@
 // Cmd+P palette: local session search, pasted session-link lookup, and
 // connected-server search (with the old-server fallback). Created once by ChatApp.
 import { sessionIdIn, mergeLocalServerHits, orderPaletteRows, showHostLabels, remoteQueryFor, describeServerSearchError } from "./palette";
-import { type Chat } from "./store";
+import { type Chat, chatMessageCount } from "./store";
 import { isServerBacked, type ServerChatHit, invokeOrBridge, searchServerChats, openChatInWindow } from "./bridge";
 import { type RemoteHit, type SearchItem } from "./chatAppData";
 import type { ServerSwitcherState } from "./serverSwitcherState.svelte";
@@ -63,9 +63,9 @@ export function createGotoPaletteState(deps: GotoPaletteDeps) {
   });
   const searchResults = $derived.by((): Chat[] => {
     const q = searchQueryLow;
-    if (!q) return deps.chats.filter((c) => c.messages.length > 0).slice(0, 8);
+    if (!q) return deps.chats.filter((c) => chatMessageCount(c) > 0).slice(0, 8);
     return deps.chats.filter((c) => {
-      if (c.messages.length === 0) return false;
+      if (chatMessageCount(c) === 0) return false;
       if (c.title.toLowerCase().includes(q)) return true;
       if (c.id.toLowerCase().includes(q)) return true;
       return c.messages.some((m) => !m.contextCleared && m.content.toLowerCase().includes(q));
