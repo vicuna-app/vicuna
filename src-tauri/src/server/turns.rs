@@ -1125,7 +1125,9 @@ async fn schedule_drop_for(st: &BridgeState, chat_id: &str) {
 /// `lazy`: pictures of earlier turns go out as references, like `chats_get`
 /// with `lazyImages`. A long lead's snapshot was 25 MB with their bytes, which
 /// timed out on slow links, so the window never showed the waiting question.
-pub fn attach(st: &BridgeState, session_id: &str, lazy: bool) -> Value {
+/// `peek`: return the live snapshot + `pendingAsk` without opening a reader
+/// queue (for status checks and MCP polling that will not drain `/poll/`).
+pub fn attach(st: &BridgeState, session_id: &str, lazy: bool, peek: bool) -> Value {
     let Some((tid, ch, started)) = st.session_turns.lock().ok().and_then(|m| m.get(session_id).cloned()) else {
         return Value::Null;
     };
@@ -1137,34 +1139,41 @@ pub fn attach(st: &BridgeState, session_id: &str, lazy: bool) -> Value {
     if let Some(rs) = rs {
         let Ok(g) = rs.lock() else { return out };
         let mut snap = g.rec.snapshot();
-        let has_ask = !snap["pendingAsk"].is_null();
-        // A reader queue of its own: the channel's queue may still be
-        // followed by the client that started the turn, and sharing it split
-        // every event between the two (both saw a shredded reply). Seeded
-        // with what is still queued minus content (the snapshot holds that;
-        // replaying would double the text). Opened under the recorder lock,
-        // so no event lands between the snapshot and the reader.
-        let seed: Vec<Value> = st
-            .events
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&ch).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| {
-                let k = e.get("type").and_then(Value::as_str).unwrap_or("");
-                !persist::is_content_event(k) && !(has_ask && k == "askrequest")
-            })
-            .collect();
-        let reader = crate::server::open_reader(&st.events, &ch, seed);
-        if let Ok(mut lp) = st.last_poll.lock() {
-            lp.insert(reader.clone(), std::time::Instant::now());
-        }
+        let reader = if peek {
+            None
+        } else {
+            let has_ask = !snap["pendingAsk"].is_null();
+            // A reader queue of its own: the channel's queue may still be
+            // followed by the client that started the turn, and sharing it split
+            // every event between the two (both saw a shredded reply). Seeded
+            // with what is still queued minus content (the snapshot holds that;
+            // replaying would double the text). Opened under the recorder lock,
+            // so no event lands between the snapshot and the reader.
+            let seed: Vec<Value> = st
+                .events
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&ch).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    let k = e.get("type").and_then(Value::as_str).unwrap_or("");
+                    !persist::is_content_event(k) && !(has_ask && k == "askrequest")
+                })
+                .collect();
+            let reader = crate::server::open_reader(&st.events, &ch, seed);
+            if let Ok(mut lp) = st.last_poll.lock() {
+                lp.insert(reader.clone(), std::time::Instant::now());
+            }
+            Some(reader)
+        };
         drop(g);
         if lazy {
             lazy_snapshot(&mut snap);
         }
-        out["channel"] = json!(reader);
+        if let Some(reader) = reader {
+            out["channel"] = json!(reader);
+        }
         out["snapshot"] = snap;
     }
     out

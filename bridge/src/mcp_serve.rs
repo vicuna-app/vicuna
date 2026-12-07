@@ -7,7 +7,9 @@
 // saved server token for `--server`. Nothing is written to stdout except
 // JSON-RPC responses; diagnostics go to stderr.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -15,58 +17,117 @@ use serde_json::{json, Value};
 use crate::client::{plain_transcript, Client};
 
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 50;
 
 const INSTRUCTIONS: &str = "\
 Control a Vicuna server (local or remote): list, search, read, create, message, \
 monitor, stop, and update Work sessions, answer pending questions, and inspect \
 installed engines/models and subscription quota. \
 Start a session with `create_session` (pass `wait: true` to block until the turn \
-settles, or omit it and poll with `session_status` / `read_session`).";
+settles, or omit it and poll with `session_status` / `read_session`). \
+Note: `create_session` and `send_message` run agent turns in the requested workspace \
+on the Vicuna server, with tools auto-approved when the server allows it.";
+
+struct ServerState {
+    server: Option<String>,
+    client: tokio::sync::Mutex<Option<Client>>,
+    in_flight: tokio::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>,
+}
+
+impl ServerState {
+    fn new(server: Option<String>) -> Self {
+        Self {
+            server,
+            client: tokio::sync::Mutex::new(None),
+            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn get_client(&self) -> Result<Client, String> {
+        let mut guard = self.client.lock().await;
+        if let Some(c) = guard.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = Client::try_new(self.server.clone())?;
+        Ok(guard.get_or_insert(c).clone())
+    }
+}
+
+fn id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
 
 /// Entry point for `vicuna mcp serve [--server URL|NAME]`.
 pub async fn serve_stdio(server: Option<String>) -> i32 {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(32);
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
-            if tx.blocking_send(line).is_err() {
+            if in_tx.blocking_send(line).is_err() {
                 break;
             }
         }
     });
 
-    let mut cached_client: Option<Client> = None;
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let writer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let stdout = std::io::stdout();
+        while let Some(resp) = out_rx.blocking_recv() {
+            let mut out = match serde_json::to_string(&resp) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("vicuna mcp serve: serialize error: {e}");
+                    continue;
+                }
+            };
+            out.push('\n');
+            let mut lock = stdout.lock();
+            if let Err(e) = lock.write_all(out.as_bytes()).and_then(|()| lock.flush()) {
+                return Err(format!("stdout write failed: {e}"));
+            }
+        }
+        Ok(())
+    });
 
-    while let Some(line) = rx.recv().await {
+    let state = Arc::new(ServerState::new(server));
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut exit_code = 0;
+
+    while let Some(line) = in_rx.recv().await {
         match line {
             Ok(line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(resp) = handle_line(trimmed, &server, &mut cached_client).await {
-                    let mut out = match serde_json::to_string(&resp) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("vicuna mcp serve: serialize error: {e}");
-                            continue;
-                        }
-                    };
-                    out.push('\n');
-                    let mut stdout = std::io::stdout().lock();
-                    if let Err(e) = stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()) {
-                        eprintln!("vicuna mcp serve: stdout write failed: {e}");
-                        return 1;
-                    }
+                tasks.retain(|h| !h.is_finished());
+                if let Some(handle) = dispatch_line(trimmed, &state, &out_tx).await {
+                    tasks.push(handle);
                 }
             }
             Err(e) => {
                 eprintln!("vicuna mcp serve: stdin read failed: {e}");
-                return 1;
+                exit_code = 1;
+                break;
             }
         }
     }
-    0
+
+    for handle in tasks {
+        let _ = handle.await;
+    }
+    drop(out_tx);
+    match writer.await {
+        Ok(Ok(())) => exit_code,
+        Ok(Err(e)) => {
+            eprintln!("vicuna mcp serve: {e}");
+            1
+        }
+        Err(e) => {
+            eprintln!("vicuna mcp serve: writer task failed: {e}");
+            1
+        }
+    }
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {
@@ -99,31 +160,46 @@ fn tool_err(message: impl Into<String>) -> Value {
     })
 }
 
-pub(crate) async fn handle_line(
-    raw: &str,
-    server: &Option<String>,
-    cached_client: &mut Option<Client>,
-) -> Option<Value> {
+enum ParsedFrame {
+    Reply(Value),
+    Ignore,
+    Cancel(Value),
+    ToolCall { id: Value, name: String, args: Value },
+}
+
+fn parse_frame(raw: &str) -> ParsedFrame {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
-        Err(e) => return Some(rpc_err(Value::Null, -32700, format!("parse error: {e}"))),
+        Err(e) => return ParsedFrame::Reply(rpc_err(Value::Null, -32700, format!("parse error: {e}"))),
     };
+    if !req.is_object() {
+        return ParsedFrame::Reply(rpc_err(
+            Value::Null,
+            -32600,
+            "invalid request: expected a JSON-RPC object (batch requests are not supported)",
+        ));
+    }
     let method = match req.get("method").and_then(Value::as_str) {
         Some(m) => m,
         None => {
-            // A JSON-RPC response or invalid frame without method: ignore notifications.
-            let id = req.get("id")?.clone();
-            return Some(rpc_err(id, -32600, "invalid request: missing method"));
+            // Ignore JSON-RPC response frames (have `result` or `error` without `method`).
+            if req.get("result").is_some() || req.get("error").is_some() {
+                return ParsedFrame::Ignore;
+            }
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            return ParsedFrame::Reply(rpc_err(id, -32600, "invalid request: missing method"));
         }
     };
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
     // Notifications have no `id` and must not receive a response.
     let Some(id) = req.get("id").cloned() else {
-        return None;
+        if method == "notifications/cancelled" {
+            if let Some(req_id) = params.get("requestId").cloned() {
+                return ParsedFrame::Cancel(req_id);
+            }
+        }
+        return ParsedFrame::Ignore;
     };
-    if id.is_null() && method.starts_with("notifications/") {
-        return None;
-    }
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
 
     match method {
         "initialize" => {
@@ -132,8 +208,8 @@ pub(crate) async fn handle_line(
                 .iter()
                 .find(|v| **v == asked)
                 .copied()
-                .unwrap_or(PROTOCOL_VERSIONS[1]);
-            Some(rpc_ok(
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            ParsedFrame::Reply(rpc_ok(
                 id,
                 json!({
                     "protocolVersion": version,
@@ -141,36 +217,91 @@ pub(crate) async fn handle_line(
                     "serverInfo": {
                         "name": "vicuna",
                         "title": "Vicuna",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": vicuna_lib::version::vicuna_version()
                     },
                     "instructions": INSTRUCTIONS
                 }),
             ))
         }
-        "ping" => Some(rpc_ok(id, json!({}))),
-        "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_schemas() }))),
+        "ping" => ParsedFrame::Reply(rpc_ok(id, json!({}))),
+        "tools/list" => ParsedFrame::Reply(rpc_ok(id, json!({ "tools": tool_schemas() }))),
         "tools/call" => {
-            let name = match params.get("name").and_then(Value::as_str) {
-                Some(n) => n,
-                None => return Some(rpc_err(id, -32602, "tools/call requires params.name")),
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return ParsedFrame::Reply(rpc_err(id, -32602, "tools/call requires params.name"));
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            // Resolve the server client lazily so `initialize`/`tools/list` still work
-            // even if `vicuna serve` is started right after the MCP client spawns us.
-            if cached_client.is_none() {
-                match Client::try_new(server.clone()) {
-                    Ok(c) => *cached_client = Some(c),
-                    Err(e) => return Some(rpc_ok(id, tool_err(e))),
-                }
+            ParsedFrame::ToolCall { id, name: name.to_string(), args }
+        }
+        _ => ParsedFrame::Reply(rpc_err(id, -32601, format!("method not found: {method}"))),
+    }
+}
+
+async fn dispatch_line(
+    raw: &str,
+    state: &Arc<ServerState>,
+    out_tx: &tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match parse_frame(raw) {
+        ParsedFrame::Reply(v) => {
+            let _ = out_tx.send(v);
+            None
+        }
+        ParsedFrame::Ignore => None,
+        ParsedFrame::Cancel(req_id) => {
+            let key = id_key(&req_id);
+            if let Some(handle) = state.in_flight.lock().await.remove(&key) {
+                handle.abort();
             }
-            let client = cached_client.as_ref().expect("just initialized");
-            let res = match dispatch_tool(client, name, &args).await {
+            None
+        }
+        ParsedFrame::ToolCall { id, name, args } => {
+            let key = id_key(&id);
+            let state_cl = Arc::clone(state);
+            let out_cl = out_tx.clone();
+            let key_cl = key.clone();
+            let mut in_flight = state.in_flight.lock().await;
+            let handle = tokio::spawn(async move {
+                let res = match state_cl.get_client().await {
+                    Ok(client) => match dispatch_tool(&client, &name, &args).await {
+                        Ok(v) => tool_ok(v),
+                        Err(e) => tool_err(e),
+                    },
+                    Err(e) => tool_err(e),
+                };
+                // Only send if not already cancelled/removed.
+                if state_cl.in_flight.lock().await.remove(&key_cl).is_some() {
+                    let _ = out_cl.send(rpc_ok(id, res));
+                }
+            });
+            in_flight.insert(key, handle.abort_handle());
+            Some(handle)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_line(
+    raw: &str,
+    server: &Option<String>,
+    cached_client: &mut Option<Client>,
+) -> Option<Value> {
+    match parse_frame(raw) {
+        ParsedFrame::Reply(v) => Some(v),
+        ParsedFrame::Ignore | ParsedFrame::Cancel(_) => None,
+        ParsedFrame::ToolCall { id, name, args } => {
+            let client = match cached_client.as_ref() {
+                Some(c) => c,
+                None => match Client::try_new(server.clone()) {
+                    Ok(c) => cached_client.get_or_insert(c),
+                    Err(e) => return Some(rpc_ok(id, tool_err(e))),
+                },
+            };
+            let res = match dispatch_tool(client, &name, &args).await {
                 Ok(v) => tool_ok(v),
                 Err(e) => tool_err(e),
             };
             Some(rpc_ok(id, res))
         }
-        _ => Some(rpc_err(id, -32601, format!("method not found: {method}"))),
     }
 }
 
@@ -239,7 +370,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                         "description": "Optional list of MCP server names to attach (empty array = none; omit = server defaults)."
                     },
                     "wait": { "type": "boolean", "description": "When true and prompt is given, wait until the turn finishes, asks a question, or times out (default: false)." },
-                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 120, max: 600)." }
+                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 50, max: 600)." }
                 }
             }
         }),
@@ -253,7 +384,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                     "session_id": { "type": "string", "description": "Full session id or unique prefix." },
                     "message": { "type": "string", "description": "Prompt text to send." },
                     "wait": { "type": "boolean", "description": "Wait until the turn settles, asks a question, or times out (default: false)." },
-                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 120, max: 600)." }
+                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 50, max: 600)." }
                 }
             }
         }),
@@ -309,7 +440,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                 "required": ["session_id", "answer"],
                 "properties": {
                     "session_id": { "type": "string", "description": "Full session id or unique prefix." },
-                    "answer": { "type": "string", "description": "The answer text (or chosen option label)." }
+                    "answer": { "type": "string", "description": "The answer text (or chosen option label)." },
+                    "ask_id": { "type": "string", "description": "Optional pending askId from session_status; if provided, refuses to answer if the pending question changed." }
                 }
             }
         }),
@@ -477,7 +609,9 @@ async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
             let raw_content = m["content"].as_str().unwrap_or("");
             let rendered = if plain { plain_transcript(raw_content) } else { raw_content.to_string() };
             let chars = rendered.chars().count();
-            let content = truncate_str(&rendered, max_chars, tail);
+            // Preserve the start of user prompts; keep the tail of assistant replies in tail mode.
+            let keep_tail = tail && role != "user";
+            let content = truncate_str(&rendered, max_chars, keep_tail);
             let mut out = json!({
                 "idx": idx,
                 "role": role,
@@ -491,6 +625,8 @@ async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
         })
         .collect();
 
+    let next_idx = offset + slice.len();
+    let has_more = next_idx < total;
     Ok(json!({
         "id": row["id"],
         "title": row["title"],
@@ -502,6 +638,8 @@ async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
         "archived": row["archived"],
         "total_messages": total,
         "offset": offset,
+        "has_more": has_more,
+        "next_offset": if has_more { json!(next_idx) } else { Value::Null },
         "messages": slice,
         "uploads": row.get("uploads").cloned().unwrap_or(json!([]))
     }))
@@ -509,20 +647,64 @@ async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
 
 async fn wait_for_settle(c: &Client, session_id: &str, timeout_secs: u64) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
-    loop {
-        let status = fetch_status(c, session_id, 8000).await?;
-        let is_running = status["status"].as_str() == Some("running");
-        let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
-        if !is_running || waiting {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            let mut timed_out = status;
-            timed_out["timed_out"] = json!(true);
-            return Ok(timed_out);
-        }
-        tokio::time::sleep(Duration::from_millis(750)).await;
+    // Attach once (at most one reader queue) so we can long-poll `/poll/<reader>`
+    // instead of opening a new reader on every poll tick.
+    let at = c
+        .invoke("work_agent_attach", json!({ "sessionId": session_id, "lazyImages": true }))
+        .await?;
+    if at.is_null() {
+        return fetch_status(c, session_id, 8000).await;
     }
+    if at.pointer("/snapshot/pendingAsk").is_some_and(|v| !v.is_null()) {
+        return fetch_status(c, session_id, 8000).await;
+    }
+    let Some(reader_channel) = at["channel"].as_str() else {
+        // Fallback for servers/mocks that omit a reader channel: peek-poll without leaking readers.
+        loop {
+            let status = fetch_status(c, session_id, 8000).await?;
+            let is_running = status["status"].as_str() == Some("running");
+            let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
+            if !is_running || waiting {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let mut timed_out = status;
+                timed_out["timed_out"] = json!(true);
+                return Ok(timed_out);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+
+    while Instant::now() < deadline {
+        let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if remaining_ms == 0 {
+            break;
+        }
+        let events = c.poll_wait(reader_channel, remaining_ms.min(15_000)).await?;
+        let notable = events.iter().any(|e| {
+            matches!(
+                e.get("type").and_then(Value::as_str),
+                Some("done" | "error" | "askrequest" | "cancelled" | "stopped")
+            )
+        });
+        if notable {
+            let status = fetch_status(c, session_id, 8000).await?;
+            let is_running = status["status"].as_str() == Some("running");
+            let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
+            if !is_running || waiting {
+                return Ok(status);
+            }
+        }
+    }
+
+    let mut timed_out = fetch_status(c, session_id, 8000).await?;
+    let is_running = timed_out["status"].as_str() == Some("running");
+    let waiting = timed_out["waiting_on_question"].as_bool().unwrap_or(false);
+    if is_running && !waiting {
+        timed_out["timed_out"] = json!(true);
+    }
+    Ok(timed_out)
 }
 
 async fn tool_create_session(c: &Client, args: &Value) -> Result<Value, String> {
@@ -543,7 +725,7 @@ async fn tool_create_session(c: &Client, args: &Value) -> Result<Value, String> 
     let has_prompt = opt_str(args, "prompt").is_some();
     if wait && has_prompt {
         let sid = row["id"].as_str().unwrap_or("");
-        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120);
+        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let settled = wait_for_settle(c, sid, timeout).await?;
         return Ok(json!({
             "session": row,
@@ -564,7 +746,7 @@ async fn tool_send_message(c: &Client, args: &Value) -> Result<Value, String> {
     let full_id = sent["id"].as_str().unwrap_or(sid).to_string();
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
     if wait {
-        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120);
+        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let settled = wait_for_settle(c, &full_id, timeout).await?;
         return Ok(json!({
             "id": full_id,
@@ -587,17 +769,21 @@ async fn fetch_status(c: &Client, sid: &str, reply_chars: usize) -> Result<Value
     let mut pending_ask = Value::Null;
     let mut live_reply: Option<String> = None;
     if running {
-        if let Ok(at) = c.invoke("work_agent_attach", json!({ "sessionId": full_id, "lazyImages": true })).await {
-            if !at.is_null() {
-                if let Some(ask) = at.pointer("/snapshot/pendingAsk").filter(|v| !v.is_null()) {
-                    pending_ask = ask.clone();
-                }
-                if let Some(msgs) = at.pointer("/snapshot/messages").and_then(Value::as_array) {
-                    if let Some(last) = msgs.iter().rev().find(|m| m["role"].as_str() == Some("assistant")) {
-                        let txt = plain_transcript(last["content"].as_str().unwrap_or(""));
-                        if !txt.trim().is_empty() {
-                            live_reply = Some(txt);
-                        }
+        let at = c
+            .invoke(
+                "work_agent_attach",
+                json!({ "sessionId": full_id, "lazyImages": true, "peek": true }),
+            )
+            .await?;
+        if !at.is_null() {
+            if let Some(ask) = at.pointer("/snapshot/pendingAsk").filter(|v| !v.is_null()) {
+                pending_ask = ask.clone();
+            }
+            if let Some(msgs) = at.pointer("/snapshot/messages").and_then(Value::as_array) {
+                if let Some(last) = msgs.iter().rev().find(|m| m["role"].as_str() == Some("assistant")) {
+                    let txt = plain_transcript(last["content"].as_str().unwrap_or(""));
+                    if !txt.trim().is_empty() {
+                        live_reply = Some(txt);
                     }
                 }
             }
@@ -662,7 +848,13 @@ async fn tool_update_session(c: &Client, args: &Value) -> Result<Value, String> 
     }
     if let Some(arch) = archived {
         let action = if arch { "archive" } else { "unarchive" };
-        last = c.session(action, json!({ "id": sid })).await?;
+        last = c.session(action, json!({ "id": sid })).await.map_err(|e| {
+            if has_update {
+                format!("session fields were updated, but {action} failed: {e}")
+            } else {
+                e
+            }
+        })?;
     }
     Ok(last)
 }
@@ -670,11 +862,15 @@ async fn tool_update_session(c: &Client, args: &Value) -> Result<Value, String> 
 async fn tool_answer_question(c: &Client, args: &Value) -> Result<Value, String> {
     let sid = req_str(args, "session_id")?;
     let answer = req_str(args, "answer")?;
+    let expected_ask_id = opt_str(args, "ask_id");
     let row = c.session("get", json!({ "id": sid, "omit_images": true })).await?;
     let full_id = row["id"].as_str().unwrap_or(sid);
 
     let at = c
-        .invoke("work_agent_attach", json!({ "sessionId": full_id, "lazyImages": true }))
+        .invoke(
+            "work_agent_attach",
+            json!({ "sessionId": full_id, "lazyImages": true, "peek": true }),
+        )
         .await?;
     let turn_id = at["turnId"]
         .as_str()
@@ -686,6 +882,13 @@ async fn tool_answer_question(c: &Client, args: &Value) -> Result<Value, String>
     let ask_id = ask["askId"]
         .as_str()
         .ok_or_else(|| "pending ask is missing askId".to_string())?;
+    if let Some(expected) = expected_ask_id {
+        if ask_id != expected {
+            return Err(format!(
+                "pending askId is `{ask_id}`, not `{expected}` (the agent may have moved on)"
+            ));
+        }
+    }
     let is_perm = ask["kind"].as_str() == Some("permission");
 
     let mut payload = json!({
@@ -804,6 +1007,86 @@ mod tests {
             .expect("method not found");
         assert_eq!(unk["id"], json!("x"));
         assert_eq!(unk["error"]["code"], json!(-32601));
+
+        // Batch / non-object frames get -32600 with id: null.
+        let batch = handle_line(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, &None, &mut client)
+            .await
+            .expect("batch rejected");
+        assert_eq!(batch["id"], Value::Null);
+        assert_eq!(batch["error"]["code"], json!(-32600));
+
+        // Client response frames (result/error without method) must be ignored.
+        assert!(
+            handle_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, &None, &mut client)
+                .await
+                .is_none()
+        );
+        assert!(
+            handle_line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"x"}}"#, &None, &mut client)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_unknown_version_negotiates_newest_and_uses_vicuna_version() {
+        let mut client = None;
+        let init = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+            &None,
+            &mut client,
+        )
+        .await
+        .expect("initialize replies");
+        assert_eq!(init["result"]["protocolVersion"], json!(PROTOCOL_VERSIONS[0]));
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            json!(vicuna_lib::version::vicuna_version())
+        );
+    }
+
+    #[test]
+    fn strip_engine_icons_removes_icons_everywhere() {
+        let mut v = json!({
+            "icon": "data:image/svg+xml;base64,top",
+            "engines": [
+                { "id": "agy", "installed": true },
+                { "id": "plugin:muse/muse", "icon": "data:image/svg+xml;base64,abc", "installed": true }
+            ],
+            "others": [
+                { "id": "other", "icon": "data:image/svg+xml;base64,xyz" }
+            ]
+        });
+        strip_engine_icons(&mut v);
+        assert!(v.get("icon").is_none());
+        assert!(v["engines"][1].get("icon").is_none());
+        assert!(v["others"][0].get("icon").is_none());
+    }
+
+    #[tokio::test]
+    async fn lazy_client_retries_after_initial_failure() {
+        // First call with an invalid server URL fails to construct Client, leaving cache empty.
+        let mut client = None;
+        let bad_server = Some("not-a-valid-url-without-token".to_string());
+        let first = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,
+            &bad_server,
+            &mut client,
+        )
+        .await
+        .expect("reply");
+        assert_eq!(first["result"]["isError"], json!(true));
+        assert!(client.is_none(), "failed try_new must not poison cache");
+
+        // Second call with a valid server URL succeeds in populating the client.
+        let good_server = Some("http://127.0.0.1:1#tok".to_string());
+        let _ = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,
+            &good_server,
+            &mut client,
+        )
+        .await;
+        assert!(client.is_some(), "subsequent valid try_new should populate cache");
     }
 
     #[test]
