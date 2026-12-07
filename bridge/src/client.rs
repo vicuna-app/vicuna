@@ -62,7 +62,8 @@ usage:
   vicuna mcp list [--json]
   vicuna mcp add NAME (--url URL [--header K=V]… | --command \"CMD ARGS\" [--env K=V]…) [--disabled]
   vicuna mcp enable|disable|rm NAME
-  vicuna mcp tools NAME";
+  vicuna mcp tools NAME
+  vicuna mcp serve [--server URL|NAME]   run Vicuna as a stdio MCP server";
 
 pub const SERVER_USAGE: &str = "vicuna server — saved servers for the client commands
 
@@ -197,10 +198,14 @@ fn resolve_server(sel: Option<String>) -> Result<(String, String), String> {
 }
 
 impl Client {
+    pub fn try_new(server: Option<String>) -> Result<Client, String> {
+        let (url, token) = resolve_server(server)?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+        Ok(Client { url, token, http })
+    }
+
     pub fn new(a: &Args) -> Client {
-        let (url, token) = resolve_server(a.get(&["--server"])).unwrap_or_else(|e| fail(e));
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_else(|e| fail(e));
-        Client { url, token, http }
+        Self::try_new(a.get(&["--server"])).unwrap_or_else(|e| fail(e))
     }
 
     async fn post(&self, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
@@ -1402,6 +1407,10 @@ pub async fn mcp_main(raw: &[String]) -> i32 {
     if sub == "help" || a.has(&["-h", "--help"]) {
         println!("{MCP_USAGE}");
         return 0;
+    }
+    if sub == "serve" {
+        a.only(&[], MCP_USAGE);
+        return crate::mcp_serve::serve_stdio(a.get(&["--server"])).await;
     }
     let c = Client::new(&a);
     let list = || async { c.invoke("mcp_list_servers", json!({})).await.unwrap_or_else(|e| fail(e)) };

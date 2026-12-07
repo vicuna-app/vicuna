@@ -1,0 +1,821 @@
+// `vicuna mcp serve [--server URL|NAME]` — expose a running Vicuna server
+// (local `vicuna serve` by default, or any saved/remote `--server`) as a
+// standard newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
+//
+// Auth: none on stdio (OS process boundary). Outbound requests to `vicuna serve`
+// reuse `Client::try_new`, which reads ~/vicuna/server/token locally or the
+// saved server token for `--server`. Nothing is written to stdout except
+// JSON-RPC responses; diagnostics go to stderr.
+
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::client::{plain_transcript, Client};
+
+const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "\
+Control a Vicuna server (local or remote): list, search, read, create, message, \
+monitor, stop, and update Work sessions, answer pending questions, and inspect \
+installed engines/models and subscription quota. \
+Start a session with `create_session` (pass `wait: true` to block until the turn \
+settles, or omit it and poll with `session_status` / `read_session`).";
+
+/// Entry point for `vicuna mcp serve [--server URL|NAME]`.
+pub async fn serve_stdio(server: Option<String>) -> i32 {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(32);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut cached_client: Option<Client> = None;
+
+    while let Some(line) = rx.recv().await {
+        match line {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(resp) = handle_line(trimmed, &server, &mut cached_client).await {
+                    let mut out = match serde_json::to_string(&resp) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("vicuna mcp serve: serialize error: {e}");
+                            continue;
+                        }
+                    };
+                    out.push('\n');
+                    let mut stdout = std::io::stdout().lock();
+                    if let Err(e) = stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()) {
+                        eprintln!("vicuna mcp serve: stdout write failed: {e}");
+                        return 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("vicuna mcp serve: stdin read failed: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+fn tool_ok(payload: Value) -> Value {
+    let text = match payload {
+        Value::String(s) => s,
+        other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message.into() }],
+        "isError": true
+    })
+}
+
+pub(crate) async fn handle_line(
+    raw: &str,
+    server: &Option<String>,
+    cached_client: &mut Option<Client>,
+) -> Option<Value> {
+    let req: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => return Some(rpc_err(Value::Null, -32700, format!("parse error: {e}"))),
+    };
+    let method = match req.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => {
+            // A JSON-RPC response or invalid frame without method: ignore notifications.
+            let id = req.get("id")?.clone();
+            return Some(rpc_err(id, -32600, "invalid request: missing method"));
+        }
+    };
+    // Notifications have no `id` and must not receive a response.
+    let Some(id) = req.get("id").cloned() else {
+        return None;
+    };
+    if id.is_null() && method.starts_with("notifications/") {
+        return None;
+    }
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
+            let version = PROTOCOL_VERSIONS
+                .iter()
+                .find(|v| **v == asked)
+                .copied()
+                .unwrap_or(PROTOCOL_VERSIONS[1]);
+            Some(rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": {
+                        "name": "vicuna",
+                        "title": "Vicuna",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": INSTRUCTIONS
+                }),
+            ))
+        }
+        "ping" => Some(rpc_ok(id, json!({}))),
+        "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_schemas() }))),
+        "tools/call" => {
+            let name = match params.get("name").and_then(Value::as_str) {
+                Some(n) => n,
+                None => return Some(rpc_err(id, -32602, "tools/call requires params.name")),
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            // Resolve the server client lazily so `initialize`/`tools/list` still work
+            // even if `vicuna serve` is started right after the MCP client spawns us.
+            if cached_client.is_none() {
+                match Client::try_new(server.clone()) {
+                    Ok(c) => *cached_client = Some(c),
+                    Err(e) => return Some(rpc_ok(id, tool_err(e))),
+                }
+            }
+            let client = cached_client.as_ref().expect("just initialized");
+            let res = match dispatch_tool(client, name, &args).await {
+                Ok(v) => tool_ok(v),
+                Err(e) => tool_err(e),
+            };
+            Some(rpc_ok(id, res))
+        }
+        _ => Some(rpc_err(id, -32601, format!("method not found: {method}"))),
+    }
+}
+
+// ---------- tool schemas ----------
+
+pub(crate) fn tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_sessions",
+            "description": "List Vicuna sessions on the server, newest first. Archived sessions are hidden unless include_archived is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Case-insensitive substring of title or workspace, or an id prefix." },
+                    "status": { "type": "string", "enum": ["any", "running", "idle"], "description": "Filter by running or idle (default: any)." },
+                    "mode": { "type": "string", "enum": ["any", "work", "chat"], "description": "Filter by Work or Chat sessions (default: any)." },
+                    "include_archived": { "type": "boolean", "description": "Include archived sessions (default: false)." },
+                    "limit": { "type": "integer", "description": "Maximum rows to return (default: 20, max: 100)." },
+                    "offset": { "type": "integer", "description": "0-based offset for pagination (default: 0)." }
+                }
+            }
+        }),
+        json!({
+            "name": "search_sessions",
+            "description": "Full-text search across session titles and message text on the Vicuna server.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Text to search for (case-insensitive)." },
+                    "limit": { "type": "integer", "description": "Maximum results (default: 10, max: 50)." }
+                }
+            }
+        }),
+        json!({
+            "name": "read_session",
+            "description": "Read a Vicuna session's metadata and messages (paginated; images omitted as metadata). Defaults to the latest messages.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." },
+                    "offset": { "type": "integer", "description": "0-based message index to start from. Omit with tail=true for the latest messages." },
+                    "limit": { "type": "integer", "description": "Maximum messages to return (default: 20, max: 100)." },
+                    "tail": { "type": "boolean", "description": "When true and offset is omitted, return the last `limit` messages (default: true)." },
+                    "max_chars_per_message": { "type": "integer", "description": "Truncate each message to this many characters (default: 8000; 0 = unlimited)." },
+                    "plain": { "type": "boolean", "description": "Collapse tool-result HTML blocks to compact plain-text lines (default: true)." }
+                }
+            }
+        }),
+        json!({
+            "name": "create_session",
+            "description": "Create a new Vicuna Work session in a workspace folder, optionally sending the first prompt immediately.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["workspace"],
+                "properties": {
+                    "workspace": { "type": "string", "description": "Absolute workspace directory path on the Vicuna server." },
+                    "prompt": { "type": "string", "description": "Optional initial prompt to start a Work turn immediately." },
+                    "engine": { "type": "string", "description": "Work harness: claude, codex, opencode, pi, fx, agy (default: server's current harness)." },
+                    "model": { "type": "string", "description": "Optional model id for the harness." },
+                    "title": { "type": "string", "description": "Optional sidebar title." },
+                    "mcp": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of MCP server names to attach (empty array = none; omit = server defaults)."
+                    },
+                    "wait": { "type": "boolean", "description": "When true and prompt is given, wait until the turn finishes, asks a question, or times out (default: false)." },
+                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 120, max: 600)." }
+                }
+            }
+        }),
+        json!({
+            "name": "send_message",
+            "description": "Send a message to an existing Vicuna Work session (starts a turn if idle, or queues into the running turn).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "message"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." },
+                    "message": { "type": "string", "description": "Prompt text to send." },
+                    "wait": { "type": "boolean", "description": "Wait until the turn settles, asks a question, or times out (default: false)." },
+                    "timeout_seconds": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 120, max: 600)." }
+                }
+            }
+        }),
+        json!({
+            "name": "session_status",
+            "description": "Check whether a session is running, idle, or waiting on a question, plus the tail of its latest assistant reply.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." },
+                    "reply_chars": { "type": "integer", "description": "Max characters of the latest reply tail to include (default: 2000)." }
+                }
+            }
+        }),
+        json!({
+            "name": "stop_session",
+            "description": "Stop a currently running turn in a Vicuna session.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." }
+                }
+            }
+        }),
+        json!({
+            "name": "update_session",
+            "description": "Update a session's title, workspace (when idle), engine, model, MCP server list, or archived state.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." },
+                    "title": { "type": "string", "description": "New session title." },
+                    "workspace": { "type": "string", "description": "New absolute workspace path (session must be idle)." },
+                    "engine": { "type": "string", "description": "New Work harness (claude, codex, opencode, pi, fx, agy)." },
+                    "model": { "type": "string", "description": "New model id (or \"default\" to clear)." },
+                    "mcp": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" },
+                        "description": "MCP server names (empty array = none; null = reset to server defaults)."
+                    },
+                    "archived": { "type": "boolean", "description": "Set true to archive or false to unarchive." }
+                }
+            }
+        }),
+        json!({
+            "name": "answer_question",
+            "description": "Answer a pending question or permission prompt on a waiting Vicuna session (see session_status for pending_ask).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "answer"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Full session id or unique prefix." },
+                    "answer": { "type": "string", "description": "The answer text (or chosen option label)." }
+                }
+            }
+        }),
+        json!({
+            "name": "list_engines",
+            "description": "List installed Work harnesses on the Vicuna server, and optionally the models available for a specific engine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engine": { "type": "string", "description": "Optional harness name (claude, codex, opencode, pi, fx, agy) to also list its models." }
+                }
+            }
+        }),
+        json!({
+            "name": "usage_status",
+            "description": "Check remaining subscription quota and reset times for installed Work harnesses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engine": { "type": "string", "description": "Optional harness name to query (default: server's current harness)." }
+                }
+            }
+        }),
+    ]
+}
+
+// ---------- tool dispatch ----------
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing required string parameter `{key}`"))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn truncate_str(s: &str, max_chars: usize, keep_tail: bool) -> String {
+    if max_chars == 0 {
+        return s.to_string();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if keep_tail {
+        let tail: String = s.chars().skip(count - max_chars).collect();
+        format!("…[truncated {} chars]…\n{tail}", count - max_chars)
+    } else {
+        let head: String = s.chars().take(max_chars).collect();
+        format!("{head}\n…[truncated {} chars]…", count - max_chars)
+    }
+}
+
+async fn dispatch_tool(c: &Client, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "list_sessions" => tool_list_sessions(c, args).await,
+        "search_sessions" => tool_search_sessions(c, args).await,
+        "read_session" => tool_read_session(c, args).await,
+        "create_session" => tool_create_session(c, args).await,
+        "send_message" => tool_send_message(c, args).await,
+        "session_status" => tool_session_status(c, args).await,
+        "stop_session" => tool_stop_session(c, args).await,
+        "update_session" => tool_update_session(c, args).await,
+        "answer_question" => tool_answer_question(c, args).await,
+        "list_engines" => tool_list_engines(c, args).await,
+        "usage_status" => tool_usage_status(c, args).await,
+        other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+async fn tool_list_sessions(c: &Client, args: &Value) -> Result<Value, String> {
+    let rows = c.session("list", json!({})).await?;
+    let mut items = rows.as_array().cloned().unwrap_or_default();
+
+    let include_archived = args.get("include_archived").and_then(Value::as_bool).unwrap_or(false);
+    let status = opt_str(args, "status").unwrap_or("any");
+    let mode = opt_str(args, "mode").unwrap_or("any");
+    let query = opt_str(args, "query").map(str::to_lowercase);
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let mut hidden_archived = 0usize;
+    items.retain(|r| {
+        let archived = r["archived"].as_bool().unwrap_or(false);
+        if archived && !include_archived {
+            hidden_archived += 1;
+            return false;
+        }
+        let running = r["running"].as_bool().unwrap_or(false);
+        match status {
+            "running" if !running => return false,
+            "idle" if running => return false,
+            _ => {}
+        }
+        let m = r["mode"].as_str().unwrap_or("chat");
+        match mode {
+            "work" if m != "work" => return false,
+            "chat" if m != "chat" => return false,
+            _ => {}
+        }
+        if let Some(q) = &query {
+            let id = r["id"].as_str().unwrap_or("").to_lowercase();
+            let title = r["title"].as_str().unwrap_or("").to_lowercase();
+            let ws = r["workspace"].as_str().unwrap_or("").to_lowercase();
+            if !id.starts_with(q) && !title.contains(q) && !ws.contains(q) {
+                return false;
+            }
+        }
+        true
+    });
+
+    items.sort_by(|a, b| {
+        let ta = a["updatedAt"].as_i64().unwrap_or(0);
+        let tb = b["updatedAt"].as_i64().unwrap_or(0);
+        tb.cmp(&ta)
+    });
+
+    let total = items.len();
+    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+
+    Ok(json!({
+        "total": total,
+        "offset": offset,
+        "hidden_archived": hidden_archived,
+        "sessions": page
+    }))
+}
+
+async fn tool_search_sessions(c: &Client, args: &Value) -> Result<Value, String> {
+    let query = req_str(args, "query")?;
+    let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(10).clamp(1, 50);
+    c.invoke("server_search_chats", json!({ "query": query, "limit": limit })).await
+}
+
+async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    let row = c.session("get", json!({ "id": sid, "omit_images": true })).await?;
+    let msgs = row["messages"].as_array().cloned().unwrap_or_default();
+    let total = msgs.len();
+
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+    let has_offset = args.get("offset").and_then(Value::as_u64).is_some();
+    let tail = args.get("tail").and_then(Value::as_bool).unwrap_or(!has_offset);
+    let offset = if let Some(o) = args.get("offset").and_then(Value::as_u64) {
+        (o as usize).min(total)
+    } else if tail {
+        total.saturating_sub(limit)
+    } else {
+        0
+    };
+    let max_chars = args.get("max_chars_per_message").and_then(Value::as_u64).unwrap_or(8000) as usize;
+    let plain = args.get("plain").and_then(Value::as_bool).unwrap_or(true);
+
+    let slice: Vec<Value> = msgs
+        .into_iter()
+        .enumerate()
+        .skip(offset)
+        .take(limit)
+        .map(|(idx, m)| {
+            let role = m["role"].as_str().unwrap_or("");
+            let raw_content = m["content"].as_str().unwrap_or("");
+            let rendered = if plain { plain_transcript(raw_content) } else { raw_content.to_string() };
+            let chars = rendered.chars().count();
+            let content = truncate_str(&rendered, max_chars, tail);
+            let mut out = json!({
+                "idx": idx,
+                "role": role,
+                "chars": chars,
+                "content": content
+            });
+            if let Some(meta) = m.get("images_meta") {
+                out["images"] = meta.clone();
+            }
+            out
+        })
+        .collect();
+
+    Ok(json!({
+        "id": row["id"],
+        "title": row["title"],
+        "workspace": row["workspace"],
+        "mode": row["mode"],
+        "engine": row["engine"],
+        "model": row["model"],
+        "running": row["running"],
+        "archived": row["archived"],
+        "total_messages": total,
+        "offset": offset,
+        "messages": slice,
+        "uploads": row.get("uploads").cloned().unwrap_or(json!([]))
+    }))
+}
+
+async fn wait_for_settle(c: &Client, session_id: &str, timeout_secs: u64) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
+    loop {
+        let status = fetch_status(c, session_id, 8000).await?;
+        let is_running = status["status"].as_str() == Some("running");
+        let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
+        if !is_running || waiting {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let mut timed_out = status;
+            timed_out["timed_out"] = json!(true);
+            return Ok(timed_out);
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+}
+
+async fn tool_create_session(c: &Client, args: &Value) -> Result<Value, String> {
+    let workspace = req_str(args, "workspace")?;
+    let mut payload = json!({ "workspace": workspace });
+    for k in ["prompt", "engine", "model", "title"] {
+        if let Some(v) = opt_str(args, k) {
+            payload[k] = json!(v);
+        }
+    }
+    if let Some(mcp) = args.get("mcp") {
+        if mcp.is_array() {
+            payload["mcp"] = mcp.clone();
+        }
+    }
+    let row = c.session("create", payload).await?;
+    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let has_prompt = opt_str(args, "prompt").is_some();
+    if wait && has_prompt {
+        let sid = row["id"].as_str().unwrap_or("");
+        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120);
+        let settled = wait_for_settle(c, sid, timeout).await?;
+        return Ok(json!({
+            "session": row,
+            "status": settled["status"],
+            "waiting_on_question": settled["waiting_on_question"],
+            "pending_ask": settled["pending_ask"],
+            "timed_out": settled.get("timed_out").cloned().unwrap_or(json!(false)),
+            "reply": settled["reply_tail"]
+        }));
+    }
+    Ok(row)
+}
+
+async fn tool_send_message(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    let message = req_str(args, "message")?;
+    let sent = c.session("send", json!({ "id": sid, "text": message })).await?;
+    let full_id = sent["id"].as_str().unwrap_or(sid).to_string();
+    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    if wait {
+        let timeout = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120);
+        let settled = wait_for_settle(c, &full_id, timeout).await?;
+        return Ok(json!({
+            "id": full_id,
+            "queued": sent["queued"],
+            "status": settled["status"],
+            "waiting_on_question": settled["waiting_on_question"],
+            "pending_ask": settled["pending_ask"],
+            "timed_out": settled.get("timed_out").cloned().unwrap_or(json!(false)),
+            "reply": settled["reply_tail"]
+        }));
+    }
+    Ok(sent)
+}
+
+async fn fetch_status(c: &Client, sid: &str, reply_chars: usize) -> Result<Value, String> {
+    let row = c.session("get", json!({ "id": sid, "omit_images": true })).await?;
+    let full_id = row["id"].as_str().unwrap_or(sid).to_string();
+    let running = row["running"].as_bool().unwrap_or(false);
+
+    let mut pending_ask = Value::Null;
+    let mut live_reply: Option<String> = None;
+    if running {
+        if let Ok(at) = c.invoke("work_agent_attach", json!({ "sessionId": full_id, "lazyImages": true })).await {
+            if !at.is_null() {
+                if let Some(ask) = at.pointer("/snapshot/pendingAsk").filter(|v| !v.is_null()) {
+                    pending_ask = ask.clone();
+                }
+                if let Some(msgs) = at.pointer("/snapshot/messages").and_then(Value::as_array) {
+                    if let Some(last) = msgs.iter().rev().find(|m| m["role"].as_str() == Some("assistant")) {
+                        let txt = plain_transcript(last["content"].as_str().unwrap_or(""));
+                        if !txt.trim().is_empty() {
+                            live_reply = Some(txt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let reply_raw = live_reply.unwrap_or_else(|| {
+        row["messages"]
+            .as_array()
+            .and_then(|arr| arr.iter().rev().find(|m| m["role"].as_str() == Some("assistant")))
+            .and_then(|m| m["content"].as_str())
+            .map(plain_transcript)
+            .unwrap_or_default()
+    });
+    let reply_tail = truncate_str(reply_raw.trim(), reply_chars, true);
+
+    Ok(json!({
+        "id": full_id,
+        "title": row["title"],
+        "workspace": row["workspace"],
+        "engine": row["engine"],
+        "model": row["model"],
+        "status": if running { "running" } else { "idle" },
+        "waiting_on_question": !pending_ask.is_null(),
+        "pending_ask": pending_ask,
+        "reply_tail": reply_tail
+    }))
+}
+
+async fn tool_session_status(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    let reply_chars = args.get("reply_chars").and_then(Value::as_u64).unwrap_or(2000) as usize;
+    fetch_status(c, sid, reply_chars).await
+}
+
+async fn tool_stop_session(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    c.session("stop", json!({ "id": sid })).await
+}
+
+async fn tool_update_session(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    let mut upd = json!({ "id": sid });
+    let mut has_update = false;
+    for k in ["title", "workspace", "engine", "model"] {
+        if let Some(v) = opt_str(args, k) {
+            upd[k] = json!(v);
+            has_update = true;
+        }
+    }
+    if let Some(mcp) = args.get("mcp") {
+        upd["mcp"] = mcp.clone();
+        has_update = true;
+    }
+    let archived = args.get("archived").and_then(Value::as_bool);
+    if !has_update && archived.is_none() {
+        return Err("provide at least one field to update (title, workspace, engine, model, mcp, archived)".into());
+    }
+    let mut last = Value::Null;
+    if has_update {
+        last = c.session("update", upd).await?;
+    }
+    if let Some(arch) = archived {
+        let action = if arch { "archive" } else { "unarchive" };
+        last = c.session(action, json!({ "id": sid })).await?;
+    }
+    Ok(last)
+}
+
+async fn tool_answer_question(c: &Client, args: &Value) -> Result<Value, String> {
+    let sid = req_str(args, "session_id")?;
+    let answer = req_str(args, "answer")?;
+    let row = c.session("get", json!({ "id": sid, "omit_images": true })).await?;
+    let full_id = row["id"].as_str().unwrap_or(sid);
+
+    let at = c
+        .invoke("work_agent_attach", json!({ "sessionId": full_id, "lazyImages": true }))
+        .await?;
+    let turn_id = at["turnId"]
+        .as_str()
+        .ok_or_else(|| format!("session {full_id} has no live turn"))?;
+    let ask = at
+        .pointer("/snapshot/pendingAsk")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| format!("session {full_id} is not waiting on a question"))?;
+    let ask_id = ask["askId"]
+        .as_str()
+        .ok_or_else(|| "pending ask is missing askId".to_string())?;
+    let is_perm = ask["kind"].as_str() == Some("permission");
+
+    let mut payload = json!({
+        "turnId": turn_id,
+        "askId": ask_id,
+        "answer": answer
+    });
+    if !is_perm {
+        payload["record"] = json!({
+            "display": format!("**Answer:** {answer}"),
+            "dismissed": false
+        });
+    }
+    c.invoke("work_agent_answer", payload).await?;
+    Ok(json!({ "id": full_id, "askId": ask_id, "answered": true }))
+}
+
+fn strip_engine_icons(info: &mut Value) {
+    if let Some(obj) = info.as_object_mut() {
+        obj.remove("icon");
+        for key in ["engines", "others"] {
+            if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                for entry in arr {
+                    if let Some(e) = entry.as_object_mut() {
+                        e.remove("icon");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn tool_list_engines(c: &Client, args: &Value) -> Result<Value, String> {
+    let mut info = c.invoke("work_engine_info", json!({})).await?;
+    strip_engine_icons(&mut info);
+    if let Some(engine) = opt_str(args, "engine") {
+        let models = c.invoke("work_models", json!({ "engine": engine })).await?;
+        return Ok(json!({ "engines": info, "engine": engine, "models": models }));
+    }
+    Ok(info)
+}
+
+async fn tool_usage_status(c: &Client, args: &Value) -> Result<Value, String> {
+    let mut payload = json!({});
+    if let Some(engine) = opt_str(args, "engine") {
+        payload["engine"] = json!(engine);
+    }
+    c.invoke("work_usage", payload).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initialize_ping_and_tools_list_without_running_server() {
+        let mut client = None;
+        let server = Some("http://127.0.0.1:1#tok".to_string());
+
+        let init = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            &server,
+            &mut client,
+        )
+        .await
+        .expect("initialize replies");
+        assert_eq!(init["id"], json!(1));
+        assert_eq!(init["result"]["protocolVersion"], json!("2025-03-26"));
+        assert_eq!(init["result"]["serverInfo"]["name"], json!("vicuna"));
+        assert!(client.is_none(), "initialize must not require server connection");
+
+        // Notification produces no reply.
+        let notif = handle_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &server,
+            &mut client,
+        )
+        .await;
+        assert!(notif.is_none());
+
+        let ping = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, &server, &mut client)
+            .await
+            .expect("ping replies");
+        assert_eq!(ping["result"], json!({}));
+
+        let list = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#, &server, &mut client)
+            .await
+            .expect("tools/list replies");
+        let tools = list["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "list_sessions",
+            "search_sessions",
+            "read_session",
+            "create_session",
+            "send_message",
+            "session_status",
+            "stop_session",
+            "update_session",
+            "answer_question",
+            "list_engines",
+            "usage_status",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_method_and_parse_error_return_jsonrpc_errors() {
+        let mut client = None;
+        let bad = handle_line("{not json", &None, &mut client).await.expect("parse error");
+        assert_eq!(bad["error"]["code"], json!(-32700));
+
+        let unk = handle_line(r#"{"jsonrpc":"2.0","id":"x","method":"nope/foo"}"#, &None, &mut client)
+            .await
+            .expect("method not found");
+        assert_eq!(unk["id"], json!("x"));
+        assert_eq!(unk["error"]["code"], json!(-32601));
+    }
+
+    #[test]
+    fn truncate_str_handles_head_tail_and_utf8() {
+        assert_eq!(truncate_str("hello", 10, true), "hello");
+        assert_eq!(truncate_str("hello", 0, true), "hello");
+        let tail = truncate_str("abcdef", 3, true);
+        assert!(tail.ends_with("def") && tail.contains("3 chars"));
+        let head = truncate_str("abcdef", 3, false);
+        assert!(head.starts_with("abc") && head.contains("3 chars"));
+        // Multi-byte UTF-8 safe
+        let utf8 = truncate_str("😀😁😂😃😄", 2, true);
+        assert!(utf8.ends_with("😃😄"));
+    }
+}

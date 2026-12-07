@@ -23,6 +23,7 @@
 
 mod cli;
 mod client;
+mod mcp_serve;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
@@ -106,7 +107,7 @@ sessions (client of a running `vicuna serve`, local or --server URL|NAME):
   vicuna schedule list|add|rm             scheduled sends (`vicuna schedule help`)
   vicuna engines                           installed harnesses
   vicuna models [-e HARNESS]               models a harness offers
-  vicuna mcp list|add|enable|disable|rm|tools   MCP servers (`vicuna mcp help`)
+  vicuna mcp list|add|enable|disable|rm|tools|serve   MCP servers & stdio MCP (`vicuna mcp help`)
   vicuna server list|add|rm                saved servers for --server
   vicuna api list | ACTION [json|k=v …]    call any server action directly (`vicuna api help`)";
 
