@@ -62,7 +62,10 @@ usage:
   vicuna mcp list [--json]
   vicuna mcp add NAME (--url URL [--header K=V]… | --command \"CMD ARGS\" [--env K=V]…) [--disabled]
   vicuna mcp enable|disable|rm NAME
-  vicuna mcp tools NAME";
+  vicuna mcp tools NAME
+  vicuna mcp serve [--server URL|NAME]   run Vicuna as a stdio MCP server
+                                         (lets clients run Work turns in any workspace;
+                                         tools auto-approve if the server allows it)";
 
 pub const SERVER_USAGE: &str = "vicuna server — saved servers for the client commands
 
@@ -154,6 +157,7 @@ pub fn mcp_arg(v: &str) -> Value {
 
 // ---------- server connection ----------
 
+#[derive(Clone)]
 pub struct Client {
     url: String,
     token: String,
@@ -197,10 +201,14 @@ fn resolve_server(sel: Option<String>) -> Result<(String, String), String> {
 }
 
 impl Client {
+    pub fn try_new(server: Option<String>) -> Result<Client, String> {
+        let (url, token) = resolve_server(server)?;
+        let http = reqwest::Client::builder().build().map_err(|e| e.to_string())?;
+        Ok(Client { url, token, http })
+    }
+
     pub fn new(a: &Args) -> Client {
-        let (url, token) = resolve_server(a.get(&["--server"])).unwrap_or_else(|e| fail(e));
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_else(|e| fail(e));
-        Client { url, token, http }
+        Self::try_new(a.get(&["--server"])).unwrap_or_else(|e| fail(e))
     }
 
     async fn post(&self, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
@@ -244,9 +252,17 @@ impl Client {
         self.invoke("cli_session", args).await
     }
 
+    pub async fn poll_wait(&self, channel: &str, wait_ms: u64) -> Result<(Vec<Value>, bool), String> {
+        let wait_ms = wait_ms.clamp(100, 30_000);
+        let http_timeout = Duration::from_millis(wait_ms.saturating_add(15_000));
+        let v = self.post(&format!("/poll/{channel}?wait={wait_ms}"), None, http_timeout).await?;
+        let events = v.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+        let gone = v.get("gone").and_then(Value::as_bool).unwrap_or(false);
+        Ok((events, gone))
+    }
+
     async fn poll(&self, channel: &str) -> Result<Vec<Value>, String> {
-        let v = self.post(&format!("/poll/{channel}?wait=15000"), None, Duration::from_secs(30)).await?;
-        Ok(v.get("events").and_then(Value::as_array).cloned().unwrap_or_default())
+        Ok(self.poll_wait(channel, 15_000).await?.0)
     }
 }
 
@@ -1402,6 +1418,10 @@ pub async fn mcp_main(raw: &[String]) -> i32 {
     if sub == "help" || a.has(&["-h", "--help"]) {
         println!("{MCP_USAGE}");
         return 0;
+    }
+    if sub == "serve" {
+        a.only(&[], MCP_USAGE);
+        return crate::mcp_serve::serve_stdio(a.get(&["--server"])).await;
     }
     let c = Client::new(&a);
     let list = || async { c.invoke("mcp_list_servers", json!({})).await.unwrap_or_else(|e| fail(e)) };
