@@ -252,15 +252,17 @@ impl Client {
         self.invoke("cli_session", args).await
     }
 
-    pub async fn poll_wait(&self, channel: &str, wait_ms: u64) -> Result<Vec<Value>, String> {
+    pub async fn poll_wait(&self, channel: &str, wait_ms: u64) -> Result<(Vec<Value>, bool), String> {
         let wait_ms = wait_ms.clamp(100, 30_000);
         let http_timeout = Duration::from_millis(wait_ms.saturating_add(15_000));
         let v = self.post(&format!("/poll/{channel}?wait={wait_ms}"), None, http_timeout).await?;
-        Ok(v.get("events").and_then(Value::as_array).cloned().unwrap_or_default())
+        let events = v.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+        let gone = v.get("gone").and_then(Value::as_bool).unwrap_or(false);
+        Ok((events, gone))
     }
 
     async fn poll(&self, channel: &str) -> Result<Vec<Value>, String> {
-        self.poll_wait(channel, 15_000).await
+        Ok(self.poll_wait(channel, 15_000).await?.0)
     }
 }
 

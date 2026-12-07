@@ -645,6 +645,26 @@ async fn tool_read_session(c: &Client, args: &Value) -> Result<Value, String> {
     }))
 }
 
+async fn peek_poll_until_settle(c: &Client, session_id: &str, deadline: Instant) -> Result<Value, String> {
+    loop {
+        let status = fetch_status(c, session_id, 8000).await?;
+        let is_running = status["status"].as_str() == Some("running");
+        let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
+        if !is_running || waiting {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let mut timed_out = status;
+            timed_out["timed_out"] = json!(true);
+            return Ok(timed_out);
+        }
+        let sleep_for = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(500));
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 async fn wait_for_settle(c: &Client, session_id: &str, timeout_secs: u64) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
     // Attach once (at most one reader queue) so we can long-poll `/poll/<reader>`
@@ -660,20 +680,7 @@ async fn wait_for_settle(c: &Client, session_id: &str, timeout_secs: u64) -> Res
     }
     let Some(reader_channel) = at["channel"].as_str() else {
         // Fallback for servers/mocks that omit a reader channel: peek-poll without leaking readers.
-        loop {
-            let status = fetch_status(c, session_id, 8000).await?;
-            let is_running = status["status"].as_str() == Some("running");
-            let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
-            if !is_running || waiting {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                let mut timed_out = status;
-                timed_out["timed_out"] = json!(true);
-                return Ok(timed_out);
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        return peek_poll_until_settle(c, session_id, deadline).await;
     };
 
     while Instant::now() < deadline {
@@ -681,19 +688,30 @@ async fn wait_for_settle(c: &Client, session_id: &str, timeout_secs: u64) -> Res
         if remaining_ms == 0 {
             break;
         }
-        let events = c.poll_wait(reader_channel, remaining_ms.min(15_000)).await?;
-        let notable = events.iter().any(|e| {
-            matches!(
-                e.get("type").and_then(Value::as_str),
-                Some("done" | "error" | "askrequest" | "cancelled" | "stopped")
-            )
+        let (events, gone) = c.poll_wait(reader_channel, remaining_ms.min(15_000)).await?;
+        let terminal = events.iter().any(|e| {
+            matches!(e.get("type").and_then(Value::as_str), Some("done" | "error"))
         });
-        if notable {
+        let asked = events.iter().any(|e| {
+            matches!(e.get("type").and_then(Value::as_str), Some("askrequest"))
+        });
+        if terminal || asked || gone {
             let status = fetch_status(c, session_id, 8000).await?;
             let is_running = status["status"].as_str() == Some("running");
             let waiting = status["waiting_on_question"].as_bool().unwrap_or(false);
             if !is_running || waiting {
                 return Ok(status);
+            }
+            if gone || terminal {
+                // Reader queue is evicted or already drained its terminal event while `running`
+                // is still clearing: drop into bounded peek-polling instead of spinning `/poll/`.
+                let sleep_for = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250));
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                return peek_poll_until_settle(c, session_id, deadline).await;
             }
         }
     }

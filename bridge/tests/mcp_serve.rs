@@ -19,6 +19,9 @@ struct MockState {
     wait_polls: AtomicUsize,
     // Controls `sess-ask`: flips pendingAsk on after first poll.
     ask_polls: AtomicUsize,
+    // Controls `sess-gone`: `/poll/` returns `gone: true`, `get` clears `running` on 2nd call.
+    gone_polls: AtomicUsize,
+    gone_gets: AtomicUsize,
 }
 
 fn start_mock_server() -> (u16, Arc<MockState>) {
@@ -29,6 +32,8 @@ fn start_mock_server() -> (u16, Arc<MockState>) {
         readers_opened: AtomicUsize::new(0),
         wait_polls: AtomicUsize::new(0),
         ask_polls: AtomicUsize::new(0),
+        gone_polls: AtomicUsize::new(0),
+        gone_gets: AtomicUsize::new(0),
     });
     let state_bg = state.clone();
 
@@ -81,6 +86,9 @@ fn start_mock_server() -> (u16, Arc<MockState>) {
                     } else if path.contains("ch-timeout~r1") {
                         thread::sleep(Duration::from_millis(250));
                         ("200 OK", json!({ "events": [] }))
+                    } else if path.contains("ch-gone~r1") {
+                        state.gone_polls.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", json!({ "events": [], "gone": true }))
                     } else if path.contains("ch-slow~r1") {
                         // Long poll for concurrency/cancel test
                         thread::sleep(Duration::from_secs(5));
@@ -171,6 +179,24 @@ fn start_mock_server() -> (u16, Arc<MockState>) {
                                     "archived": false,
                                     "messages": []
                                 })),
+                                "sess-gone" => {
+                                    let n = state.gone_gets.fetch_add(1, Ordering::SeqCst);
+                                    let done = n >= 1;
+                                    Ok(json!({
+                                        "id": "sess-gone",
+                                        "title": "Gone reader",
+                                        "workspace": "/tmp/app",
+                                        "mode": "work",
+                                        "engine": "claude",
+                                        "running": !done,
+                                        "archived": false,
+                                        "messages": if done {
+                                            json!([{ "role": "assistant", "content": "Finished after gone." }])
+                                        } else {
+                                            json!([])
+                                        }
+                                    }))
+                                }
                                 "sess-timeout" | "sess-slow" => Ok(json!({
                                     "id": id,
                                     "title": "Slow turn",
@@ -267,6 +293,11 @@ fn start_mock_server() -> (u16, Arc<MockState>) {
                                         }
                                     }))
                                 }
+                                "sess-gone" => Ok(json!({
+                                    "turnId": "turn-gone",
+                                    "channel": "ch-gone~r1",
+                                    "snapshot": { "pendingAsk": null, "messages": [] }
+                                })),
                                 "sess-timeout" => Ok(json!({
                                     "turnId": "turn-timeout",
                                     "channel": "ch-timeout~r1",
@@ -545,6 +576,29 @@ fn wait_settle_ask_and_timeout_open_at_most_one_reader_each() {
     assert_eq!(timed_data["status"], json!("running"));
     assert_eq!(timed_data["timed_out"], json!(true));
     assert_eq!(state.readers_opened.load(Ordering::SeqCst), 3, "timeout wait must open at most 1 reader");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn wait_handles_gone_reader_without_spinning_poll() {
+    let (port, state) = start_mock_server();
+    let (mut child, mut stdin, mut stdout) = spawn_mcp(port);
+
+    let res = rpc(&mut stdin, &mut stdout, json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "send_message", "arguments": { "session_id": "sess-gone", "message": "go", "wait": true, "timeout_seconds": 5 } }
+    }));
+    assert_eq!(res["result"]["isError"], json!(false));
+    let data: Value = serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(data["status"], json!("idle"));
+    assert_eq!(data["timed_out"], json!(false));
+    assert_eq!(data["reply"], json!("Finished after gone."));
+    assert_eq!(state.gone_polls.load(Ordering::SeqCst), 1, "must not spin /poll/ after gone: true");
+    assert_eq!(state.readers_opened.load(Ordering::SeqCst), 1, "must open at most 1 reader");
 
     drop(stdin);
     assert!(child.wait().unwrap().success());

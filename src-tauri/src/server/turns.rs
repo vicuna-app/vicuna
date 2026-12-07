@@ -1135,7 +1135,11 @@ pub fn attach(st: &BridgeState, session_id: &str, lazy: bool, peek: bool) -> Val
         return Value::Null;
     }
     let rs = st.recorders.lock().ok().and_then(|m| m.get(&ch).cloned());
-    let mut out = json!({ "turnId": tid, "channel": ch, "startedMs": started });
+    let mut out = if peek {
+        json!({ "turnId": tid, "startedMs": started })
+    } else {
+        json!({ "turnId": tid, "channel": ch, "startedMs": started })
+    };
     if let Some(rs) = rs {
         let Ok(g) = rs.lock() else { return out };
         let mut snap = g.rec.snapshot();
