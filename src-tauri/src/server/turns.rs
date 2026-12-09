@@ -1782,7 +1782,7 @@ mod tests {
         assert_eq!(evs[0]["message"]["content"], "also run the tests");
         assert_eq!(evs[0]["from"]["title"], "Lead");
         // a window reloading while it is pending: in the snapshot, not replayed
-        let snap = attach(&st, "chat", false);
+        let snap = attach(&st, "chat", false, false);
         let pq = &snap["snapshot"]["pendingQueue"];
         assert_eq!(pq.as_array().unwrap().len(), 1);
         assert_eq!(pq[0]["from"]["id"], "lead");
@@ -1825,7 +1825,7 @@ mod tests {
         ch.send(WorkAgentEvent::Think { text: "Reasoning".into() }).unwrap();
         ch.send(WorkAgentEvent::ToolStart { name:"read".into(), args:json!({"path":"a.txt"}) }).unwrap();
         write_rec(&st, &rs, false).await;
-        let snap = attach(&st, "chat", false);
+        let snap = attach(&st, "chat", false, false);
         assert_eq!(snap["snapshot"]["pendingHead"]["name"], "read");
         let reader = snap["channel"].as_str().unwrap().to_string();
         assert!(reader.starts_with("channel~"), "attach opens a reader of its own");
