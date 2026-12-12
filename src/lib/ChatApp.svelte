@@ -64,7 +64,7 @@
   import LazyImg from "$lib/LazyImg.svelte";
   import { isImageRef, resolveImage } from "$lib/lazyImages";
   import { connectionBannerText, isTransportError, onConnectionChange, stopFailureMessage, type ConnectionState } from "$lib/connection";
-  import { BridgeChannel, backendBaseUrl, invokeOrBridge, bridgeAvailable, isRemoteServer, isServerBacked, activeServerId, switchServer, listServers, connectServer, touchServer, removeServer, renameServer, serverLbProxyUrl, searchServerChats, openChatInWindow, type ServerInfo, type ServerChatHit } from "$lib/bridge";
+  import { BridgeChannel, backendBaseUrl, backendIsElsewhere, invokeOrBridge, bridgeAvailable, isRemoteServer, isServerBacked, activeServerId, switchServer, listServers, connectServer, touchServer, removeServer, renameServer, serverLbProxyUrl, searchServerChats, openChatInWindow, type ServerInfo, type ServerChatHit } from "$lib/bridge";
   import { extractSessionId, sessionLinkAction } from "$lib/deepLink";
   import { orderPaletteRows, remoteQueryFor, sessionIdIn, showHostLabels, describeServerSearchError, mergeLocalServerHits } from "$lib/palette";
   import { isNewerRelease, pickAssetForPlatform, releaseTimestamp, currentPlatform, formatAssetSize, formatBuildDate, type ReleaseInfo } from "$lib/update";
@@ -153,6 +153,7 @@
   import type { FitAddon as XFitAddon } from "@xterm/addon-fit";
   import { findMentions, renderMentions, renderUserMessage } from "$lib/mentions";
   import { type StreamSel, textOffsetIn, nodeForOffset, copyText, copyTermSelection, CODE_CHECK_SVG, hasDroppedFiles, prefillAsk, revealCard, imageFileToDataUrl, pastedImageFiles, openExternal, openTokenPage, withBrowserTimeout, BROWSER_START_TIMEOUT_MS, BROWSER_START_TIMEOUT_MESSAGE, isMac, isWindows, validateWorkspace, canonicalWorkspace, ensureScratchWorkspace, clampExplorerWidth, EXPLORER_MIN_W, EXPLORER_DEFAULT_W } from "$lib/chatDom";
+  import { loopbackPort, withOrigin, onServerHost } from "$lib/loopbackUrl";
   import { type PendingAsk, type LaterAsk, type ModelChoice, type RemoteHit, type SearchItem, type ChatTurnEvent, type ChatTurnOperation, BROWSE_CATS, SUGGESTIONS, WORK_SUGGESTIONS, SHOW_ARCHIVED_KEY, USAGE_CACHE_KEY, SERVER_SETUP_CMD, WARM_RECENT_COUNT, resolveAppUpdateReleaseNotes, openRouterUsageText, newMcpEnabled, scheduleTz } from "$lib/chatAppData";
   import { createMcpState } from "$lib/mcpState.svelte";
   import { createBrowserState } from "$lib/browserState.svelte";
@@ -466,7 +467,39 @@
     const d = e.data as { type?: unknown; url?: unknown } | null;
     if (!d || d.type !== "live-browser:open-external" || typeof d.url !== "string") return;
     if (!/^https?:\/\//.test(d.url)) return;
-    void openExternal(d.url);
+    void openLink(d.url);
+  }
+
+  /** Open an http(s) link outside the app. When the backend is on another
+   *  machine, a `localhost:<port>` link names THAT machine: the server puts
+   *  the port on its tailnet (`port_expose`, `tailscale serve`) and the link
+   *  is rewritten onto that origin; without tailscale it falls back to the
+   *  server's own host (dev servers bound to all interfaces). */
+  async function openLink(url: string) {
+    const port = backendIsElsewhere() ? loopbackPort(url) : null;
+    if (port == null) return void openExternal(url);
+    // plain browsers block window.open after an await: claim the tab now
+    const tab = isTauriRuntime() ? null : window.open("about:blank", "_blank");
+    const go = (target: string) => {
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = target;
+      } else void openExternal(target);
+    };
+    try {
+      const r = await invokeOrBridge<{ url: string }>("port_expose", { port });
+      go(withOrigin(url, r.url));
+    } catch (e) {
+      const base = await backendBaseUrl().catch(() => null);
+      const alt = base ? onServerHost(url, base) : null;
+      if (!alt) {
+        tab?.close();
+        error = `Couldn't open ${url} from the server: ${e instanceof Error ? e.message : String(e)}`;
+        return;
+      }
+      flashNotice(`Couldn't share port ${port} over Tailscale (${e instanceof Error ? e.message : String(e)}); trying the server's address instead`, 8000);
+      go(alt);
+    }
   }
 
   /** prompts typed while a work turn is live: they join the context at the
@@ -3388,7 +3421,7 @@
         const href = a.getAttribute("href") ?? "";
         if (/^(https?:\/\/|mailto:)/i.test(href)) {
           e.preventDefault();
-          void openExternal(href);
+          void openLink(href);
           return;
         }
         // internal/app links (/#… routes, vicuna:// deep links): leave to
@@ -3432,7 +3465,7 @@
       const href = a?.getAttribute("href") ?? "";
       if (a && /^(https?:\/\/|mailto:)/i.test(href)) {
         e.preventDefault();
-        void openExternal(href);
+        void openLink(href);
       }
     };
     el.addEventListener("auxclick", onAux);

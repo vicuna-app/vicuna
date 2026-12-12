@@ -433,7 +433,7 @@ pub fn live_ctx() -> Ctx<'static> {
         home: home(),
         exe: std::fs::canonicalize(&exe).unwrap_or(exe),
         log: serve_log(),
-        tailscale: crate::cli::find_tailscale(std::env::var_os("PATH").as_deref(), |p| p.exists()).is_some(),
+        tailscale: vicuna_lib::tailscale::available(),
     }
 }
 

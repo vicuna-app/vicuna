@@ -1108,6 +1108,17 @@ async fn dispatch(
         }
         // the registry itself: every action this server answers
         "api_actions" => Ok(serde_json::json!(API_ACTIONS)),
+        // a remote window opening a `localhost:<port>` link (Browser tab's
+        // open-in-browser): put that port on the tailnet via `tailscale
+        // serve` and hand back the HTTPS origin to open instead
+        "port_expose" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).ok_or("port_expose needs a port")? as u16;
+            port_expose_allowed(port, OWN_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
+            let url = tokio::task::spawn_blocking(move || crate::tailscale::expose_local_port(port))
+                .await
+                .map_err(|e| e.to_string())??;
+            Ok(serde_json::json!({ "url": url }))
+        }
         _ => Err(format!("unknown bridge command {cmd}")),
     }
 }
@@ -1577,6 +1588,22 @@ static EMBEDDED_RESOURCE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::syn
 /// app, the `vicuna` CLI, a future mobile app — and headless tests reach the
 /// same behavior. `vicuna api list` prints this; a test keeps it equal to the
 /// `dispatch` arms.
+/// Port this server listens on (set by `bind`); `port_expose` refuses it.
+static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// `port_expose` never puts Vicuna's own server or the `lb` daemon (browser
+/// control with no auth of its own) on the tailnet.
+fn port_expose_allowed(port: u16, own: u16) -> Result<(), String> {
+    if port == own {
+        return Err("that is Vicuna's own server port; it is not exposed this way".into());
+    }
+    let lb_base = crate::browser::lb_port().min(crate::browser::LB_PORT);
+    if crate::browser::managed_ports(lb_base).contains(&port) || port == crate::browser::lb_port() {
+        return Err("that is the browser engine's port; it is not exposed".into());
+    }
+    Ok(())
+}
+
 pub const API_ACTIONS: &[&str] = &[
     "message_delete",
     "message_edit",
@@ -1664,6 +1691,7 @@ pub const API_ACTIONS: &[&str] = &[
     "schedule_put",
     "schedule_remove",
     "server_info",
+    "port_expose",
     "server_read_attachment",
     "server_search_chats",
     "server_upgrade",
@@ -1768,6 +1796,7 @@ pub async fn bind(cfg: &Config) -> Result<Bound, String> {
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("bind {addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    OWN_PORT.store(addr.port(), std::sync::atomic::Ordering::Relaxed);
     let state = Arc::new(state);
     if state.db.is_some() {
         // server mode: scheduled sends and MCP wake-ups run with no window
@@ -2314,5 +2343,17 @@ mod web_route_tests {
 
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod port_expose_tests {
+    #[test]
+    fn refuses_own_and_browser_ports() {
+        assert!(super::port_expose_allowed(7421, 7421).is_err());
+        assert!(super::port_expose_allowed(crate::browser::LB_PORT, 7421).is_err());
+        assert!(super::port_expose_allowed(crate::browser::LB_PORT + 3, 7421).is_err());
+        assert!(super::port_expose_allowed(5199, 7421).is_ok());
+        assert!(super::port_expose_allowed(3000, 7421).is_ok());
     }
 }
