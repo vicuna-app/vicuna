@@ -22,12 +22,12 @@ pub type Pool = SqlitePool;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, forked_from TEXT, fork_from_index INTEGER)",
-    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', model TEXT, idx INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', model TEXT, idx INTEGER NOT NULL, created_at INTEGER)",
     "CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, idx)",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ];
 const CHAT_MIGRATIONS: &[&str] = &["forked_from TEXT", "fork_from_index INTEGER", "model TEXT", "mode TEXT", "workspace TEXT", "goal TEXT", "updated_at INTEGER", "extra TEXT", "rev INTEGER", "server_recorded INTEGER"];
-const MSG_MIGRATIONS: &[&str] = &["images TEXT", "gen_ms REAL", "gen_tps REAL", "summary INTEGER", "gen_cost REAL", "workspace TEXT", "context_cleared INTEGER"];
+const MSG_MIGRATIONS: &[&str] = &["images TEXT", "gen_ms REAL", "gen_tps REAL", "summary INTEGER", "gen_cost REAL", "workspace TEXT", "context_cleared INTEGER", "created_at INTEGER"];
 
 /// Open (creating if needed) a server database at `path`.
 pub async fn open(path: &Path) -> Result<SqlitePool, String> {
@@ -134,6 +134,9 @@ fn message_json(m: &sqlx::sqlite::SqliteRow) -> Value {
     if m.try_get::<Option<i64>, _>("context_cleared").ok().flatten() == Some(1) {
         o["contextCleared"] = json!(true);
     }
+    if let Some(t) = m.try_get::<Option<i64>, _>("created_at").ok().flatten() {
+        o["createdAt"] = json!(t);
+    }
     o
 }
 
@@ -143,7 +146,7 @@ pub async fn load_chats(pool: &SqlitePool) -> Result<Value, String> {
     load_chats_with_queries(
         pool,
         &format!("SELECT {CHAT_COLS} FROM chats ORDER BY COALESCE(updated_at, created_at) DESC"),
-        "SELECT chat_id, role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared FROM messages ORDER BY chat_id, idx",
+        "SELECT chat_id, role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages ORDER BY chat_id, idx",
     )
     .await
 }
@@ -162,7 +165,7 @@ pub async fn load_chat_list(pool: &SqlitePool) -> Result<Value, String> {
         pool,
         &format!("SELECT {CHAT_COLS} FROM chats ORDER BY COALESCE(updated_at, created_at) DESC, id ASC"),
         &format!(
-            "SELECT chat_id, role, substr(content, 1, {LIST_PREVIEW_CHARS}) AS content, model, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared FROM messages ORDER BY chat_id, idx"
+            "SELECT chat_id, role, substr(content, 1, {LIST_PREVIEW_CHARS}) AS content, model, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages ORDER BY chat_id, idx"
         ),
     )
     .await?;
@@ -289,7 +292,7 @@ async fn insert_messages<'c>(
         });
         let images = imgs.filter(|v| !v.is_empty()).map(|v| serde_json::to_string(&v).unwrap_or_default());
         sqlx::query(
-            "INSERT INTO messages (chat_id, role, content, thinking, model, idx, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO messages (chat_id, role, content, thinking, model, idx, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(chat_id)
         .bind(&m.role)
@@ -304,6 +307,7 @@ async fn insert_messages<'c>(
         .bind(m.gen_cost)
         .bind(&m.workspace)
         .bind(m.context_cleared.map(i64::from))
+        .bind(m.created_at)
         .execute(&mut **tx)
         .await?;
     }
@@ -495,7 +499,7 @@ pub async fn load_chat(pool: &SqlitePool, id: &str) -> Result<Option<Value>, Str
         return Ok(None);
     };
     let msgs = sqlx::query(
-        "SELECT role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared FROM messages WHERE chat_id = $1 ORDER BY idx",
+        "SELECT role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages WHERE chat_id = $1 ORDER BY idx",
     )
     .bind(id)
     .fetch_all(&mut *tx)
@@ -525,7 +529,7 @@ pub async fn load_chat_tail(pool: &SqlitePool, id: &str, tail: i64) -> Result<Op
         .await
         .map_err(err)?;
     let mut msgs = sqlx::query(
-        "SELECT role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared FROM messages WHERE chat_id = $1 ORDER BY idx DESC LIMIT $2",
+        "SELECT role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages WHERE chat_id = $1 ORDER BY idx DESC LIMIT $2",
     )
     .bind(id)
     .bind(tail.max(1))
@@ -970,6 +974,42 @@ mod tests {
         bad["messages"][0]["images"] = json!(["vicuna-img:00000000000000000000000000000000"]);
         merge_json(&pool, &json!([bad]), vec![], &Default::default()).await.unwrap();
         assert!(load_chat(&pool, "r").await.unwrap().unwrap()["messages"][0].get("images").map_or(true, |v| v.is_null()));
+    }
+
+    #[tokio::test]
+    async fn message_timestamps_are_additive_and_never_backfilled() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        // a database written before per-message timestamps existed
+        sqlx::raw_sql(
+            "CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, forked_from TEXT, fork_from_index INTEGER);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', model TEXT, idx INTEGER NOT NULL);
+             INSERT INTO chats (id, title, created_at) VALUES ('old', 'Old', 1);
+             INSERT INTO messages (chat_id, role, content, idx) VALUES ('old', 'user', 'before timestamps', 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        init_schema(&pool).await.unwrap();
+
+        // the migration leaves the old row NULL: no date is invented for it
+        let old = load_chat(&pool, "old").await.unwrap().unwrap();
+        assert!(old["messages"][0].get("createdAt").is_none());
+
+        // newly written messages carry their own stamp, old rows still don't
+        let mut messages = old["messages"].as_array().unwrap().clone();
+        messages.push(json!({"role": "user", "content": "after timestamps", "createdAt": 1_781_000_000_123i64}));
+        write_messages(&pool, "old", &messages, None).await.unwrap();
+
+        for loaded in [
+            load_chat(&pool, "old").await.unwrap().unwrap(),
+            load_chats(&pool).await.unwrap()[0].clone(),
+            load_chat_list(&pool).await.unwrap()[0].clone(),
+            load_chat_tail(&pool, "old", 10).await.unwrap().unwrap(),
+        ] {
+            let rows = loaded["messages"].as_array().unwrap();
+            assert!(rows[0].get("createdAt").is_none(), "old row stays NULL");
+            assert_eq!(rows[1]["createdAt"], 1_781_000_000_123i64);
+        }
     }
 
     #[tokio::test]

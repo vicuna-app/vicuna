@@ -66,7 +66,9 @@ pub(super) async fn clear_context(st: &Arc<BridgeState>, args: &Value) -> Result
     if persist::context_start_index(&messages) == messages.len() {
         return Ok(json!({"notice": "There is no context to clear."}));
     }
-    messages.push(json!({"role": "assistant", "content": "", "contextCleared": true}));
+    let mut marker = json!({"role": "assistant", "content": "", "contextCleared": true});
+    persist::stamp_message(&mut marker, turns::now_ms());
+    messages.push(marker);
     let db = st.db.as_ref().ok_or("no server db")?;
     server_store::write_messages(db, &id, &messages, None).await?;
     st.redo_history.clear(&id);
@@ -108,9 +110,10 @@ pub(super) async fn compact(st: &Arc<BridgeState>, args: &Value) -> Result<Value
         return Ok(json!({"notice": "Session changed during compaction — try again."}));
     }
     // Keep older summaries identifiable. History starts at the latest one.
-    messages.push(
-        json!({"role": "assistant", "content": summary.trim(), "model": model, "summary": true}),
-    );
+    let mut summary_msg =
+        json!({"role": "assistant", "content": summary.trim(), "model": model, "summary": true});
+    persist::stamp_message(&mut summary_msg, turns::now_ms());
+    messages.push(summary_msg);
     let db = st.db.as_ref().ok_or("no server db")?;
     server_store::write_messages(db, &id, &messages, None).await?;
     st.redo_history.clear(&id);

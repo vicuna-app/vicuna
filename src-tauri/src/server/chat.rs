@@ -204,13 +204,16 @@ pub(super) async fn summarize(
             format!("{who}: {text} [{images} image(s) attached]")
         }
     }).collect::<Vec<_>>().join("\n\n");
+    let started = turns::now_ms();
+    let mut placeholder = persist::assistant_placeholder(model);
+    persist::stamp_message(&mut placeholder, started);
     let turn = Arc::new(Turn {
         id: turns::uuid(),
-        started_at: turns::now_ms(),
+        started_at: started,
         extending: false,
         stop: Notify::new(),
         state: Mutex::new(Live {
-            messages: vec![persist::assistant_placeholder(model)],
+            messages: vec![placeholder],
             index: 0,
             original: String::new(),
             generated: String::new(),
@@ -315,7 +318,7 @@ async fn prepare(st: &BridgeState, args: &Value) -> Result<(Value, Arc<Turn>, Op
                 chat["title"] = json!(title);
             }
             chat["updatedAt"] = json!(now);
-            messages.push(json!({"role": "user", "content": content, "images": images}));
+            messages.push(json!({"role": "user", "content": content, "images": images, "createdAt": now}));
         }
         Operation::Regenerate { index } | Operation::Continue { index } => {
             if index.checked_add(1) != Some(messages.len())
@@ -363,7 +366,9 @@ async fn prepare(st: &BridgeState, args: &Value) -> Result<(Value, Arc<Turn>, Op
         }
     }
     if !extending {
-        messages.push(persist::assistant_placeholder(&options.model));
+        let mut ph = persist::assistant_placeholder(&options.model);
+        persist::stamp_message(&mut ph, now);
+        messages.push(ph);
     }
     let index = messages.len() - 1;
     let original = messages[index]["content"].as_str().unwrap_or("").to_owned();

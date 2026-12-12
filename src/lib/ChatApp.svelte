@@ -166,6 +166,7 @@
   import { createMessagingBridgesState } from "$lib/messagingBridgesState.svelte";
   import { createTerminalsState } from "$lib/terminalsState.svelte";
   import { MESSAGE_PAGE, TAIL_FETCH, LOAD_EARLIER_PX, renderStart, earlierStart, windowRows, type TailPreview } from "$lib/messageWindow";
+  import { dateSeparators } from "$lib/dateSeparators";
 
   let { sessionId = null }: { sessionId: string | null } = $props();
 
@@ -898,6 +899,20 @@
   /** skeleton only until something can be drawn */
   const showSkeleton = $derived(activeLoading && msgStart == null);
   const msgRows = $derived(activeChat && msgStart != null ? windowRows(activeChat.messages, msgStart, activeChat.partial ? activePreview : null, activeMsgCount) : []);
+  /** Signal-style day pills, aligned to `msgRows`. The message just before the
+   *  rendered window counts too, so scrolling back never repeats a day that
+   *  the page above already showed. */
+  const dateLabels = $derived.by(() => {
+    const chat = activeChat;
+    if (!chat || msgStart == null) return [] as (string | null)[];
+    const preview = chat.partial ? activePreview : null;
+    const at = (i: number): ChatMsg | undefined =>
+      preview && i >= preview.offset
+        ? (preview.messages[i - preview.offset] ?? chat.messages[i])
+        : chat.messages[i];
+    const previous = msgStart > 0 ? at(msgStart - 1) : null;
+    return dateSeparators(msgRows.map((row) => row.m), { previous });
+  });
   const msgFloor = $derived(activeChat?.partial ? (activePreview?.offset ?? 0) : 0);
   const busy = $derived(isSessionBusy(activeId) || activeLoading || (activeId != null && liveHintIds.includes(activeId)));
   const activeStreaming = $derived(activeId != null && streamingIds.includes(activeId));
@@ -1186,7 +1201,7 @@
         const c = item.chatId ? chats.find((x) => x.id === item.chatId) : undefined;
         return c && (c.mode ?? "chat") === "work" ? c : undefined;
       };
-      const msg: ChatMsg = { role: "user", content: item.text, ...(item.images?.length ? { images: [...item.images] } : {}) };
+      const msg: ChatMsg = { role: "user", content: item.text, createdAt: Date.now(), ...(item.images?.length ? { images: [...item.images] } : {}) };
       let chat = find();
       // a compaction or a plain stream holds the session: try again next tick
       if (chat && (isCompacting(chat.id) || isChatStreaming(chat.id))) return;
@@ -1211,7 +1226,7 @@
       }
       const titleSrc = item.text || "Image";
       const title = titleSrc.slice(0, 32) + (titleSrc.length > 32 ? ".." : "");
-      const reply: ChatMsg = { role: "assistant", content: "", thinking: "", model: selectedModel };
+      const reply: ChatMsg = { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() };
       if (!chat) {
         // complete before it enters reactive state (see send())
         chat = {
@@ -1275,7 +1290,7 @@
     await ensureChatFull(chat);
     // the await may have outlived the session or its idle state
     if (!chats.some((x) => x.id === chatId) || isWorkRunning(chatId) || isCompacting(chatId) || isChatStreaming(chatId)) return false;
-    const reply: ChatMsg = { role: "assistant", content: "", thinking: "", model: selectedModel };
+    const reply: ChatMsg = { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() };
     chat.updatedAt = Date.now();
     chat.messages = [...chat.messages, msg, reply];
     chats = [chat, ...chats.filter((x) => x.id !== chat.id)];
@@ -1298,7 +1313,7 @@
     const w = chats.find((x) => x.id === chatId);
     const lead = w?.leadId ? chats.find((x) => x.id === w.leadId) : undefined;
     if (!w || !lead) return;
-    const msg: ChatMsg = { role: "user", content: workerDoneMessage({ id: w.id, title: w.title, engine: w.engine || engineId(workEngineInfo), model: w.engine ? (w.workModel ?? null) : workModel }, lastReply(chatId) ?? "", stopped) };
+    const msg: ChatMsg = { role: "user", content: workerDoneMessage({ id: w.id, title: w.title, engine: w.engine || engineId(workEngineInfo), model: w.engine ? (w.workModel ?? null) : workModel }, lastReply(chatId) ?? "", stopped), createdAt: Date.now() };
     const trySend = (n: number) =>
       void sendToWorkSession(lead.id, msg)
         .then((ok) => {
@@ -1374,7 +1389,8 @@
         const ws = await canonicalWorkspace(str("workspace") || leadWs);
         const message = str("message");
         const title = (str("title") || message || "Worker").slice(0, 40);
-        const msgs: ChatMsg[] = message ? [{ role: "user", content: message }, { role: "assistant", content: "", thinking: "", model: selectedModel }] : [];
+        const now = Date.now();
+        const msgs: ChatMsg[] = message ? [{ role: "user", content: message, createdAt: now }, { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: now }] : [];
         // complete before it enters reactive state (see send())
         const c: Chat = {
           id: crypto.randomUUID(),
@@ -1404,7 +1420,7 @@
         if (!message) throw new Error("`message` is required.");
         const running = isWorkRunning(c.id);
         const leadTitle = chats.find((x) => x.id === leadId)?.title ?? "";
-        const ok = await sendToWorkSession(c.id, { role: "user", content: message }, { from: { id: leadId, title: leadTitle } });
+        const ok = await sendToWorkSession(c.id, { role: "user", content: message, createdAt: Date.now() }, { from: { id: leadId, title: leadTitle } });
         if (!ok) throw new Error(`"${c.title}" is busy (compacting or streaming) or has no workspace; try again shortly.`);
         if (report) reportIds.add(c.id);
         const acknowledgement = running ? `Queued into the running turn of "${c.title}".` : `Started a turn in "${c.title}".`;
@@ -1471,7 +1487,7 @@
     if (!a) return;
     const m = laterAnswerMessage(a.question, a);
     if (!m) return;
-    const msg: ChatMsg = { role: "user", content: m.text, ...(m.images.length ? { images: m.images } : {}) };
+    const msg: ChatMsg = { role: "user", content: m.text, createdAt: Date.now(), ...(m.images.length ? { images: m.images } : {}) };
     try {
       const sent = await sendToWorkSession(a.chatId, msg);
       if (!sent) {
@@ -3612,7 +3628,7 @@
     if (target.role === "assistant") {
       updated[editingIndex] = { ...target, content: text, images };
     } else {
-      updated[editingIndex] = { role: "user", content: text, ...(images ? { images } : {}) };
+      updated[editingIndex] = { role: "user", content: text, createdAt: target.createdAt, ...(images ? { images } : {}) };
       chat.updatedAt = Date.now();
       if (text && (chat.title === "New session" || chat.title === "New Session")) {
         chat.title = text.slice(0, 32) + (text.length > 32 ? ".." : "");
@@ -3671,7 +3687,7 @@
       return;
     }
     // editing own message: replace it, drop everything after, regenerate
-    chat.messages = [...chat.messages.slice(0, editingIndex), { role: "user", content: text, ...(images ? { images } : {}) }];
+    chat.messages = [...chat.messages.slice(0, editingIndex), { role: "user", content: text, createdAt: target.createdAt, ...(images ? { images } : {}) }];
     // re-engaging the thread re-times it like a fresh reply
     chat.updatedAt = Date.now();
     chats = [chat, ...chats.filter((x) => x.id !== chat.id)];
@@ -3691,7 +3707,7 @@
         error = "Work mode needs a workspace folder — pick one with the folder pill, then regenerate.";
         return;
       }
-      chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel }];
+      chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() }];
       chats = [...chats];
       await runWorkTurn(chat, chat.messages.length - 1, chat.workspace, [], { freshSession: true });
       return;
@@ -3699,7 +3715,7 @@
     const history: ChatMsg[] = [
       ...compactedHistory(chat.messages)
     ];
-    chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel }];
+    chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() }];
     await streamInto(chat, chat.messages.length - 1, history, true);
   }
 
@@ -4014,7 +4030,7 @@
         const c = chats.find((x) => x.id === chat.id);
         if (c && c.messages[index]) {
           const m = c.messages[index];
-          c.messages[index] = { role: "assistant", content: m.content + tok, thinking: (m.thinking ?? "") + th, thinkingOpen: m.thinkingOpen, model: m.model ?? selectedModel, genMs: m.genMs, genTps: m.genTps, genCost: m.genCost };
+          c.messages[index] = { role: "assistant", content: m.content + tok, thinking: (m.thinking ?? "") + th, thinkingOpen: m.thinkingOpen, model: m.model ?? selectedModel, createdAt: m.createdAt, genMs: m.genMs, genTps: m.genTps, genCost: m.genCost };
           chats = [...chats];
         }
       });
@@ -4225,7 +4241,7 @@
     // drop the old reply and generate fresh with the currently selected model
     chat.messages = [...chat.messages.slice(0, i)];
     const freshHistory: ChatMsg[] = compactedHistory(chat.messages);
-    chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel }];
+    chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() }];
     chats = [...chats];
     if ((chat.mode ?? "chat") === "work") {
       // work threads re-run the agent, not a plain reply — and stopping the
@@ -4321,7 +4337,7 @@
     // Keep older summaries marked so handoff detection can skip them.
     c.messages = [
       ...c.messages,
-      { role: "assistant", content: summary.trim(), model: selectedModel, summary: true }
+      { role: "assistant", content: summary.trim(), model: selectedModel, summary: true, createdAt: Date.now() }
     ];
     chats = [...chats];
     save();
@@ -4336,7 +4352,7 @@
       await runServerSessionTool("session_clear_context", chat);
       return;
     }
-    chat.messages = [...chat.messages, { role: "assistant", content: "", contextCleared: true }];
+    chat.messages = [...chat.messages, { role: "assistant", content: "", contextCleared: true, createdAt: Date.now() }];
     dropUndoStash(chat.id);
     chats = [...chats];
     save();
@@ -4502,14 +4518,15 @@
       const [initMcp, initSkills] = effectiveMode === "work"
         ? await Promise.all([newMcpEnabled(mcp.homeMcpEnabled, mcp.mcpServers), newSessionSkills(homeSkillsEnabled)])
         : [undefined, undefined];
+      const now = Date.now();
       chat = {
         id: stagedId,
         title: titleSrc.slice(0, 32) + (titleSrc.length > 32 ? ".." : ""),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
         messages: [
-          { role: "user", content: fullText, ...(images ? { images } : {}) },
-          { role: "assistant", content: "", thinking: "", model: selectedModel }
+          { role: "user", content: fullText, createdAt: now, ...(images ? { images } : {}) },
+          { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: now }
         ],
         mode: effectiveMode,
         mcpEnabled: initMcp,
@@ -4535,13 +4552,14 @@
       }
       // a new user message re-times the session: sidebar Today/Yesterday
       // and ordering follow this, not creation
-      chat.updatedAt = Date.now();
-      chat.messages = [...chat.messages, { role: "user", content: fullText, ...(images ? { images } : {}) }];
+      const now = Date.now();
+      chat.updatedAt = now;
+      chat.messages = [...chat.messages, { role: "user", content: fullText, createdAt: now, ...(images ? { images } : {}) }];
       if (chat.title === "New session" || chat.title === "New Session") {
         const titleSrc = text || (images ? "Image" : (firstUploadName ?? "New session"));
         chat.title = titleSrc.slice(0, 32) + (titleSrc.length > 32 ? ".." : "");
       }
-      chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel }];
+      chat.messages = [...chat.messages, { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: now }];
       // most-recently-active first, so the just-messaged session jumps to top
       chats = [chat, ...chats.filter((x) => x.id !== chat!.id)];
     }
@@ -4578,7 +4596,7 @@
     const chatId = activeId;
     if (!chatId || (!text && !images?.length)) return null;
     const id = crypto.randomUUID();
-    const msg: ChatMsg = { role: "user", content: text, ...(images ? { images } : {}) };
+    const msg: ChatMsg = { role: "user", content: text, createdAt: Date.now(), ...(images ? { images } : {}) };
     queuedMsgs = [...queuedMsgs, { chatId, id, msg }];
     const turnId = workTurnIds.get(chatId);
     if (turnId) {
@@ -6315,7 +6333,7 @@
       let idx = c.messages.length - 1;
       if (idx < 0) continue;
       if (c.messages[idx].role !== "assistant") {
-        c.messages = [...c.messages, { role: "assistant", content: "" }];
+        c.messages = [...c.messages, { role: "assistant", content: "", createdAt: Date.now() }];
         idx = c.messages.length - 1;
         chats = [...chats];
       }
@@ -6626,7 +6644,7 @@
         const c = chats.find((x) => x.id === chat.id);
         if (c && c.messages[curIndex]) {
           const m = c.messages[curIndex];
-          c.messages[curIndex] = { role: "assistant", content: m.content + tok, thinking: (m.thinking ?? "") + th, thinkingOpen: m.thinkingOpen, model: turnModel, ...(m.workspace || turnWorkspace ? { workspace: m.workspace ?? turnWorkspace } : {}), genMs: m.genMs, genTps: m.genTps, genCost: m.genCost };
+          c.messages[curIndex] = { role: "assistant", content: m.content + tok, thinking: (m.thinking ?? "") + th, thinkingOpen: m.thinkingOpen, model: turnModel, createdAt: m.createdAt, ...(m.workspace || turnWorkspace ? { workspace: m.workspace ?? turnWorkspace } : {}), genMs: m.genMs, genTps: m.genTps, genCost: m.genCost };
           chats = [...chats];
         }
       });
@@ -6718,7 +6736,7 @@
           } catch { /* plain-text answer */ }
           const m = laterAnswerMessage(question, { text, images, multi: false, picked: [] });
           if (m) {
-            const msg: ChatMsg = { role: "user", content: m.text, ...(m.images.length ? { images: m.images } : {}) };
+            const msg: ChatMsg = { role: "user", content: m.text, createdAt: Date.now(), ...(m.images.length ? { images: m.images } : {}) };
             void sendToWorkSession(chat.id, msg)
               .then((sent) => { if (!sent) error = "The agent stopped waiting for your answer; the session is busy, so send it again in a moment."; })
               .catch((err) => { error = `Answer not sent: ${String(err)}`; });
@@ -6847,8 +6865,9 @@
           const c = live();
           if (c) {
             c.updatedAt = Date.now();
+            const now = Date.now();
             for (const { msg: q } of leftovers) {
-              c.messages = [...c.messages, q, { role: "assistant", content: "", thinking: "", model: turnModel }];
+              c.messages = [...c.messages, { createdAt: now, ...q }, { role: "assistant", content: "", thinking: "", model: turnModel, createdAt: now }];
             }
             chats = [c, ...chats.filter((x) => x.id !== c.id)];
             save();
@@ -6882,6 +6901,7 @@
           void sendToWorkSession(chat.id, {
             role: "user",
             content: mcpWakeMessage(wakeServers),
+            createdAt: Date.now(),
           });
         }
       }
@@ -7016,11 +7036,12 @@
           const t = live();
           if (t) {
             t.updatedAt = Date.now();
+            const now = Date.now();
             for (const q of ev.messages) {
               t.messages = [
                 ...t.messages,
-                { role: "user", content: q.content, ...(q.images ? { images: q.images } : {}) },
-                { role: "assistant", content: "", thinking: "", model: turnModel, ...(turnWorkspace ? { workspace: turnWorkspace } : {}) }
+                { role: "user", content: q.content, createdAt: typeof q.createdAt === "number" ? q.createdAt : now, ...(q.images ? { images: q.images } : {}) },
+                { role: "assistant", content: "", thinking: "", model: turnModel, createdAt: now, ...(turnWorkspace ? { workspace: turnWorkspace } : {}) }
               ];
             }
             chats = [t, ...chats.filter((x) => x.id !== t.id)];
@@ -7308,7 +7329,7 @@
           const fresh = adoptServerChat(raw);
           // the server's copy wins whole (title, pins, …: a rename made
           // elsewhere must not be overwritten by this window's stale row)
-          Object.assign(c, fresh, { messages: [...fresh.messages, sent, { role: "assistant", content: "", thinking: "", model: turnModel }] });
+          Object.assign(c, fresh, { messages: [...fresh.messages, sent, { role: "assistant", content: "", thinking: "", model: turnModel, createdAt: Date.now() }] });
           chats = [...chats];
           if (reportTo) reportIds.add(chat.id);
           await runWorkTurn(chat, c.messages.length - 1, workspace, seedContext, { ...opts, retried: true });
@@ -7358,7 +7379,7 @@
       createdAt: Date.now(),
       updatedAt: Date.now(),
       messages: [
-        { role: "assistant", content: "", thinking: "", model: selectedModel }
+        { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() }
       ],
       mode: "work",
       mcpEnabled: await newMcpEnabled(),
@@ -8387,10 +8408,13 @@
             {/each}
           </div>
         {/if}
-        {#each msgRows as row (row.i)}
+        {#each msgRows as row, k (row.i)}
           {@const m = row.m}
           {@const i = row.i}
           {@const copyKey = `${activeId}:${i}`}
+          {#if dateLabels[k]}
+            <div class="date-sep" data-testid="date-separator">{dateLabels[k]}</div>
+          {/if}
           {@const bgDone = m.role === "user" && editingIndex !== i ? parseBgDoneMessage(m.content) : null}
           {@const mcpWake = !bgDone && m.role === "user" && editingIndex !== i ? parseMcpWakeMessage(m.content) : null}
           {@const workerDone = !bgDone && !mcpWake && m.role === "user" && editingIndex !== i ? parseWorkerDone(m.content) : null}
@@ -9838,6 +9862,8 @@
   .skel-row { height: 32px; display: flex; align-items: center; padding: 0 4px; }
   .skel-note { margin-top: 8px; font-size: 11px; color: var(--faint); padding: 0 4px; }
   .earlier-note { text-align: center; font-size: 12px; color: var(--muted, #888); padding: 8px 0 4px; }
+  /* Signal-style day pill: quieter than any bubble, centered over the thread */
+  .date-sep { align-self: center; text-align: center; font-size: 11.5px; font-weight: 500; letter-spacing: 0.01em; color: var(--muted-2, var(--muted, #888)); background: var(--item-bg, var(--hover, transparent)); border: 1px solid var(--border, transparent); border-radius: 999px; padding: 3px 10px; margin: 10px auto 2px; width: fit-content; }
   .skel-thread { display: flex; flex-direction: column; gap: 22px; padding: 24px 0; max-width: 760px; width: 100%; margin: 0 auto; }
   .skel-bubble { align-self: flex-end; height: 38px; border-radius: 14px; }
   .skel-answer { display: flex; flex-direction: column; gap: 10px; }

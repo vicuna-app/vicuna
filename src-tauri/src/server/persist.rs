@@ -137,6 +137,15 @@ pub fn assistant_placeholder(model: &str) -> Value {
     json!({ "role": "assistant", "content": "", "thinking": "", "model": model })
 }
 
+/// Stamp a newly created row with its creation time. Rows loaded from older
+/// databases have no `createdAt` and are left alone: separators never invent a
+/// date for them.
+pub fn stamp_message(message: &mut Value, at: i64) {
+    if message.get("createdAt").and_then(Value::as_i64).is_none() {
+        message["createdAt"] = json!(at);
+    }
+}
+
 /// The display transcript of one session during a Work turn, built from the
 /// turn's events exactly like the window builds it.
 #[derive(Debug, Clone)]
@@ -317,16 +326,19 @@ impl Recorder {
             "queuedrained" => {
                 let ids: Vec<String> = ev.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                 self.pending_queue.retain(|q| !ids.iter().any(|id| q["id"] == id.as_str()));
+                let now = crate::server::turns::now_ms();
                 for q in ev.get("messages").and_then(Value::as_array).cloned().unwrap_or_default() {
                     let mut u = json!({ "role": "user", "content": q.get("content").and_then(Value::as_str).unwrap_or("") });
                     if let Some(imgs) = q.get("images").filter(|v| v.is_array()) {
                         u["images"] = imgs.clone();
                     }
+                    stamp_message(&mut u, now);
                     self.messages.push(u);
                     let mut ph = assistant_placeholder(&self.turn_model);
                     if let Some(ws) = &self.workspace {
                         ph["workspace"] = json!(ws);
                     }
+                    stamp_message(&mut ph, now);
                     self.messages.push(ph);
                 }
                 self.cur = self.messages.len().saturating_sub(1);
@@ -759,9 +771,15 @@ mod tests {
         r.apply(&json!({"type": "queuedrained", "ids": ["q1"], "messages": [{"role": "user", "content": "and now?"}]}), "");
         assert_eq!(r.messages.len(), 4);
         assert_eq!(r.cur, 3);
-        assert_eq!(r.messages[2], json!({"role": "user", "content": "and now?"}));
+        assert_eq!(r.messages[2]["role"], "user");
+        assert_eq!(r.messages[2]["content"], "and now?");
+        assert!(r.messages[2]["createdAt"].as_i64().is_some(), "drained prompts get a timestamp");
         assert_eq!(r.snapshot()["pendingQueue"], json!([]), "taken: no longer pending");
-        assert_eq!(r.messages[3], json!({"role": "assistant", "content": "", "thinking": "", "model": "opencode/deepseek"}));
+        assert_eq!(r.messages[3]["role"], "assistant");
+        assert_eq!(r.messages[3]["content"], "");
+        assert_eq!(r.messages[3]["thinking"], "");
+        assert_eq!(r.messages[3]["model"], "opencode/deepseek");
+        assert_eq!(r.messages[3]["createdAt"], r.messages[2]["createdAt"]);
         assert!(r.touched);
 
         // agent question answered from a window: the window's Q/A record

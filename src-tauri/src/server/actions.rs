@@ -37,6 +37,9 @@ pub fn apply_edit(msgs: &mut Vec<Value>, index: usize, content: &str, images: Op
         if let Some(i) = images {
             m["images"] = i;
         }
+        if let Some(t) = target.get("createdAt") {
+            m["createdAt"] = t.clone();
+        }
         m
     } else {
         let mut m = target.clone();
@@ -197,7 +200,9 @@ pub async fn dispatch(st: &Arc<BridgeState>, cmd: &str, args: &Value) -> Result<
                 let original = load(st, source).await?;
                 chat["forkedFrom"] = json!({"id": source, "title": original["title"]});
                 if let Some(model) = args["placeholderModel"].as_str() {
-                    chat["messages"] = json!([super::persist::assistant_placeholder(model)]);
+                    let mut ph = super::persist::assistant_placeholder(model);
+                    super::persist::stamp_message(&mut ph, now);
+                    chat["messages"] = json!([ph]);
                 }
             }
             as_save_row(&mut chat);
