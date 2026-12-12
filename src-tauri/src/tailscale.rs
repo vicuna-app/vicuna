@@ -107,13 +107,20 @@ pub fn pick_https_port(status: &serde_json::Value, backend_port: u16, wanted: Op
     (8443..=8499).find(|p| !used.contains(p)).unwrap_or(8443)
 }
 
-/// HTTPS port for exposing a local dev port: reuse one already proxying to
-/// it, else the same number when tailscale isn't serving anything there (so
-/// `localhost:5199` becomes `<host>.ts.net:5199`), else the first free from
-/// 8443. Never takes over a port that serves something else.
-pub fn pick_local_https_port(status: &serde_json::Value, port: u16) -> u16 {
-    if let Some(p) = port_proxying_to(status, port) {
+/// HTTPS port for sharing local `port` through its proxy on `proxy`: reuse
+/// one already pointing at the proxy, or at `port` itself (a share made
+/// before the proxy existed), or the `port`-numbered entry whose backend is
+/// a dead loopback port (this proxy's predecessor, from before a server
+/// restart; `alive` probes it). Else the same number when tailscale isn't
+/// serving anything there (so `localhost:5199` becomes `<host>.ts.net:5199`),
+/// else the first free from 8443. Never takes over a live foreign share.
+pub fn pick_local_https_port(status: &serde_json::Value, port: u16, proxy: u16, alive: impl Fn(u16) -> bool) -> u16 {
+    if let Some(p) = port_proxying_to(status, proxy).or_else(|| port_proxying_to(status, port)) {
         return p;
+    }
+    let shares = local_shares(status);
+    if shares.iter().any(|(h, l)| *h == port && !alive(*l)) {
+        return port;
     }
     let used = used_ports(status);
     if !used.contains(&port) {
@@ -175,13 +182,6 @@ pub fn tailscale_expose(backend_port: u16, wanted: Option<u16>) -> Result<String
     serve(&ts, https, backend_port)
 }
 
-/// Expose a loopback dev port: tailnet-only HTTPS origin.
-fn expose_local_port(port: u16) -> Result<String, String> {
-    let ts = locate()?;
-    let https = pick_local_https_port(&serve_status(&ts), port);
-    serve(&ts, https, port)
-}
-
 /// Port Vicuna's own server listens on (set by `server::bind`).
 static SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
@@ -212,15 +212,22 @@ fn listening(port: u16) -> bool {
     })
 }
 
-/// `port_expose` / vicuna-mcp `share_port`: check the port, make sure
-/// something answers on it, then put it on the tailnet. Blocking (runs the
-/// tailscale CLI).
-pub fn share_local_port(port: u16) -> Result<String, String> {
+/// Before sharing (`share_proxy::share`): a permitted port that something
+/// answers on. Blocking (connect probe).
+pub fn check_shareable(port: u16) -> Result<(), String> {
     share_allowed(port, SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
     if !listening(port) {
         return Err(format!("nothing is listening on localhost:{port} on the server; start it first"));
     }
-    expose_local_port(port)
+    Ok(())
+}
+
+/// Point a tailnet HTTPS port at the Host-rewriting proxy (`proxy`) for
+/// local `port`. Blocking (runs the tailscale CLI).
+pub fn expose_via_proxy(port: u16, proxy: u16) -> Result<String, String> {
+    let ts = locate()?;
+    let https = pick_local_https_port(&serve_status(&ts), port, proxy, listening);
+    serve(&ts, https, proxy)
 }
 
 /// Current `tailscale serve` shares that proxy to a local port:
@@ -247,19 +254,28 @@ pub fn local_shares(status: &serde_json::Value) -> Vec<(u16, u16)> {
     out
 }
 
-/// `share_port {action: "list"}`: the shares to local ports, one per line.
-pub fn list_local_shares() -> Result<Vec<(u16, u16)>, String> {
-    Ok(local_shares(&serve_status(&locate()?)))
+/// `local_shares` with share proxies (proxy port -> target port, from
+/// `share_proxy::running`) resolved to the port they forward to.
+fn resolve_proxies(shares: Vec<(u16, u16)>, proxies: &std::collections::HashMap<u16, u16>) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = shares.into_iter().map(|(h, l)| (h, proxies.get(&l).copied().unwrap_or(l))).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `share_port {action: "list"}`: (https port, local port).
+pub fn list_local_shares(proxies: &std::collections::HashMap<u16, u16>) -> Result<Vec<(u16, u16)>, String> {
+    Ok(resolve_proxies(local_shares(&serve_status(&locate()?)), proxies))
 }
 
 /// `share_port {action: "stop"}`: turn off every HTTPS share proxying to
 /// localhost:`port`. Refuses the same ports `share_local_port` does, so an
 /// agent can't take down the share Vicuna's own server runs on. Returns the
 /// HTTPS ports that were turned off.
-pub fn unshare_local_port(port: u16) -> Result<Vec<u16>, String> {
+pub fn unshare_local_port(port: u16, proxies: &std::collections::HashMap<u16, u16>) -> Result<Vec<u16>, String> {
     share_allowed(port, SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
     let ts = locate()?;
-    let https: Vec<u16> = local_shares(&serve_status(&ts)).into_iter().filter(|(_, l)| *l == port).map(|(h, _)| h).collect();
+    let https: Vec<u16> = resolve_proxies(local_shares(&serve_status(&ts)), proxies).into_iter().filter(|(_, l)| *l == port).map(|(h, _)| h).collect();
     for h in &https {
         run_ok(&mut tailscale_cmd(&ts, &["serve", &format!("--https={h}"), "off"]))?;
     }
@@ -335,7 +351,7 @@ mod tests {
         let free = l.local_addr().unwrap().port();
         assert!(listening(free));
         drop(l);
-        let e = share_local_port(free).unwrap_err();
+        let e = check_shareable(free).unwrap_err();
         assert!(e.contains("nothing is listening"), "{e}");
     }
 
@@ -349,10 +365,29 @@ mod tests {
                 "deck.ts.net:9001": { "Handlers": { "/": { "Proxy": "http://localhost:5199" } } }
             }
         });
-        assert_eq!(pick_local_https_port(&status, 4000), 4000); // free: same number
-        assert_eq!(pick_local_https_port(&status, 5199), 9001); // already exposed (localhost form)
-        assert_eq!(pick_local_https_port(&status, 3000), 5173); // exposed under another number
-        assert_eq!(pick_local_https_port(&status, 8443), 8444); // number serves something else
-        assert_eq!(pick_local_https_port(&serde_json::Value::Null, 5199), 5199);
+        let live = |_: u16| true;
+        assert_eq!(pick_local_https_port(&status, 4000, 40001, live), 4000); // free: same number
+        assert_eq!(pick_local_https_port(&status, 5199, 40002, live), 9001); // shared before the proxy existed
+        assert_eq!(pick_local_https_port(&status, 3000, 40003, live), 5173); // shared under another number
+        assert_eq!(pick_local_https_port(&status, 8443, 40004, live), 8444); // number serves something else
+        assert_eq!(pick_local_https_port(&serde_json::Value::Null, 5199, 40005, live), 5199);
+        // the current proxy wins; a dead proxy from before a restart is replaced in place
+        let proxied = json!({
+            "TCP": { "5199": {"HTTPS": true}, "6000": {"HTTPS": true} },
+            "Web": {
+                "deck.ts.net:5199": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:41000" } } },
+                "deck.ts.net:6000": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:41001" } } }
+            }
+        });
+        assert_eq!(pick_local_https_port(&proxied, 5199, 41000, live), 5199);
+        assert_eq!(pick_local_https_port(&proxied, 5199, 42000, |p| p != 41000), 5199); // stale: re-point
+        assert_eq!(pick_local_https_port(&proxied, 5199, 42000, live), 8443); // live foreign share kept
+        assert_eq!(pick_local_https_port(&proxied, 6000, 42001, |_| false), 6000);
+    }
+
+    #[test]
+    fn listing_resolves_proxies_to_their_targets() {
+        let proxies: std::collections::HashMap<u16, u16> = [(41000, 5199)].into_iter().collect();
+        assert_eq!(resolve_proxies(vec![(5199, 41000), (8446, 7421)], &proxies), vec![(5199, 5199), (8446, 7421)]);
     }
 }
