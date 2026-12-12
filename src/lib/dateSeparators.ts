@@ -1,0 +1,74 @@
+// Signal-style date pills for the transcript. Pure and timezone-aware: the
+// local calendar day comes from `Date`'s local components, never UTC.
+//
+// Only messages that actually carry a `createdAt` (epoch ms) participate.
+// Rows saved before per-message timestamps existed stay NULL: they never get
+// a date invented for them, and a transcript whose rows all predate the
+// column simply shows no separators.
+
+export interface DatedMessage {
+  createdAt?: number | null;
+}
+
+export interface DateSeparatorOptions {
+  /** Clock used for Today/Yesterday and "current year". Default `Date.now()`. */
+  now?: number;
+  /** Message immediately before the first rendered row (windowed history). */
+  previous?: DatedMessage | null;
+  /** Use "Today"/"Yesterday" instead of the date (default true). */
+  relative?: boolean;
+  todayLabel?: string;
+  yesterdayLabel?: string;
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A timestamp we can trust. Missing/nonsense values stay undefined rather
+ *  than becoming 1970 (which would invent a date for an old row). */
+function timestampOf(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Local calendar day as a UTC-based ordinal: DST-safe and comparable. */
+function localDay(ms: number): number {
+  const d = new Date(ms);
+  return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000);
+}
+
+function formatDateLabel(ts: number, now: number, opts: DateSeparatorOptions): string {
+  const d = new Date(ts);
+  const day = localDay(ts);
+  const today = localDay(now);
+  if (opts.relative !== false) {
+    if (day === today) return opts.todayLabel ?? "Today";
+    if (day === today - 1) return opts.yesterdayLabel ?? "Yesterday";
+  }
+  const year = d.getFullYear() === new Date(now).getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${WEEKDAYS[d.getDay()]}, ${d.getDate()} ${MONTHS[d.getMonth()]}${year}`;
+}
+
+/**
+ * One label per message, aligned by index: the text to show above that row,
+ * or null for no pill. A pill appears before the first timestamped message
+ * and whenever the local day differs from the previous timestamped message.
+ */
+export function dateSeparators(
+  messages: readonly DatedMessage[],
+  opts: DateSeparatorOptions = {}
+): Array<string | null> {
+  const now = opts.now ?? Date.now();
+  const labels: Array<string | null> = new Array(messages.length).fill(null);
+  let previous = timestampOf(opts.previous?.createdAt);
+  let seen = previous != null;
+  for (let i = 0; i < messages.length; i++) {
+    const ts = timestampOf(messages[i]?.createdAt);
+    if (ts == null) continue;
+    if (!seen || (previous != null && localDay(ts) !== localDay(previous))) {
+      labels[i] = formatDateLabel(ts, now, opts);
+    }
+    seen = true;
+    previous = ts;
+  }
+  return labels;
+}

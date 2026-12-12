@@ -712,11 +712,16 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
     let clear_at = messages.iter().rposition(|m| m["contextCleared"] == true);
     let fresh_session = clear_at.is_some_and(|i| reply_at.is_none_or(|r| i > r))
         || engine.changes_cli_account(previous_model);
-    messages.extend(user_msgs);
+    let created = now_ms();
+    for mut msg in user_msgs {
+        persist::stamp_message(&mut msg, created);
+        messages.push(msg);
+    }
     let mut ph = persist::assistant_placeholder(&persist::work_reply_model(None, pick.as_deref(), engine.id()));
     if !workspace.is_empty() {
         ph["workspace"] = json!(&workspace);
     }
+    persist::stamp_message(&mut ph, created);
     messages.push(ph);
     crate::server_store::write_messages(db, chat_id, &messages, Some(now_ms())).await?;
     let native: Vec<ChatMessage> =
@@ -1782,7 +1787,7 @@ mod tests {
         assert_eq!(evs[0]["message"]["content"], "also run the tests");
         assert_eq!(evs[0]["from"]["title"], "Lead");
         // a window reloading while it is pending: in the snapshot, not replayed
-        let snap = attach(&st, "chat", false);
+        let snap = attach(&st, "chat", false, false);
         let pq = &snap["snapshot"]["pendingQueue"];
         assert_eq!(pq.as_array().unwrap().len(), 1);
         assert_eq!(pq[0]["from"]["id"], "lead");
@@ -1825,7 +1830,7 @@ mod tests {
         ch.send(WorkAgentEvent::Think { text: "Reasoning".into() }).unwrap();
         ch.send(WorkAgentEvent::ToolStart { name:"read".into(), args:json!({"path":"a.txt"}) }).unwrap();
         write_rec(&st, &rs, false).await;
-        let snap = attach(&st, "chat", false);
+        let snap = attach(&st, "chat", false, false);
         assert_eq!(snap["snapshot"]["pendingHead"]["name"], "read");
         let reader = snap["channel"].as_str().unwrap().to_string();
         assert!(reader.starts_with("channel~"), "attach opens a reader of its own");

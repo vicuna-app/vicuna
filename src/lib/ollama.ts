@@ -370,6 +370,9 @@ export interface ChatMsg {
   /** attached images as data URLs (user only). Stripped to raw base64 at
    *  the transport layer — Ollama's `images[]` takes base64, not data URLs. */
   images?: string[];
+  /** epoch ms when this message was created. Absent on rows saved before
+   *  per-message timestamps existed — those show no date separator. */
+  createdAt?: number;
   /** wall-clock ms spent generating this message (accumulates across Continue) */
   genMs?: number;
   /** generation speed in tok/s from Ollama's eval stats (latest run) */
