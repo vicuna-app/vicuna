@@ -175,11 +175,95 @@ pub fn tailscale_expose(backend_port: u16, wanted: Option<u16>) -> Result<String
     serve(&ts, https, backend_port)
 }
 
-/// Expose a loopback dev port (`port_expose`): tailnet-only HTTPS origin.
-pub fn expose_local_port(port: u16) -> Result<String, String> {
+/// Expose a loopback dev port: tailnet-only HTTPS origin.
+fn expose_local_port(port: u16) -> Result<String, String> {
     let ts = locate()?;
     let https = pick_local_https_port(&serve_status(&ts), port);
     serve(&ts, https, port)
+}
+
+/// Port Vicuna's own server listens on (set by `server::bind`).
+static SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub fn set_server_port(port: u16) {
+    SERVER_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Never put Vicuna's own server or the `lb` daemon (browser control with no
+/// auth of its own) on the tailnet.
+pub fn share_allowed(port: u16, own: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err("port must be 1-65535".into());
+    }
+    if port == own {
+        return Err("that is Vicuna's own server port; it is not shared this way".into());
+    }
+    let lb_base = crate::browser::lb_port().min(crate::browser::LB_PORT);
+    if crate::browser::managed_ports(lb_base).contains(&port) || port == crate::browser::lb_port() {
+        return Err("that is the browser engine's port; it is not shared".into());
+    }
+    Ok(())
+}
+
+fn listening(port: u16) -> bool {
+    let t = std::time::Duration::from_millis(800);
+    ["127.0.0.1", "[::1]"].iter().any(|h| {
+        format!("{h}:{port}").parse().is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, t).is_ok())
+    })
+}
+
+/// `port_expose` / vicuna-mcp `share_port`: check the port, make sure
+/// something answers on it, then put it on the tailnet. Blocking (runs the
+/// tailscale CLI).
+pub fn share_local_port(port: u16) -> Result<String, String> {
+    share_allowed(port, SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
+    if !listening(port) {
+        return Err(format!("nothing is listening on localhost:{port} on the server; start it first"));
+    }
+    expose_local_port(port)
+}
+
+/// Current `tailscale serve` shares that proxy to a local port:
+/// (https port, local port), sorted by https port.
+pub fn local_shares(status: &serde_json::Value) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    let Some(web) = status.get("Web").and_then(|w| w.as_object()) else { return out };
+    for (hostport, cfg) in web {
+        let Some(https) = hostport.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) else { continue };
+        let Some(handlers) = cfg.get("Handlers").and_then(|h| h.as_object()) else { continue };
+        for h in handlers.values() {
+            let Some(proxy) = h.get("Proxy").and_then(|p| p.as_str()) else { continue };
+            let local = proxy
+                .strip_prefix("http://127.0.0.1:")
+                .or_else(|| proxy.strip_prefix("http://localhost:"))
+                .and_then(|r| r.trim_end_matches('/').parse::<u16>().ok());
+            if let Some(local) = local {
+                out.push((https, local));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `share_port {action: "list"}`: the shares to local ports, one per line.
+pub fn list_local_shares() -> Result<Vec<(u16, u16)>, String> {
+    Ok(local_shares(&serve_status(&locate()?)))
+}
+
+/// `share_port {action: "stop"}`: turn off every HTTPS share proxying to
+/// localhost:`port`. Refuses the same ports `share_local_port` does, so an
+/// agent can't take down the share Vicuna's own server runs on. Returns the
+/// HTTPS ports that were turned off.
+pub fn unshare_local_port(port: u16) -> Result<Vec<u16>, String> {
+    share_allowed(port, SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
+    let ts = locate()?;
+    let https: Vec<u16> = local_shares(&serve_status(&ts)).into_iter().filter(|(_, l)| *l == port).map(|(h, _)| h).collect();
+    for h in &https {
+        run_ok(&mut tailscale_cmd(&ts, &["serve", &format!("--https={h}"), "off"]))?;
+    }
+    Ok(https)
 }
 
 #[cfg(test)]
@@ -221,6 +305,38 @@ mod tests {
         assert_eq!(pick_https_port(&status, 7999, None), 8445); // first free
         assert_eq!(pick_https_port(&status, 7999, Some(9000)), 9000);
         assert_eq!(pick_https_port(&serde_json::Value::Null, 7421, None), 8443);
+    }
+
+    #[test]
+    fn local_shares_lists_proxies_to_local_ports() {
+        let status = json!({
+            "Web": {
+                "deck.ts.net:8446": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:7421" } } },
+                "deck.ts.net:1234": { "Handlers": { "/": { "Proxy": "http://localhost:1234" } } },
+                "deck.ts.net:9000": { "Handlers": { "/": { "Path": "/srv/files" } } }
+            }
+        });
+        assert_eq!(local_shares(&status), vec![(1234, 1234), (8446, 7421)]);
+        assert!(local_shares(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn refuses_own_and_browser_ports() {
+        assert!(share_allowed(7421, 7421).is_err());
+        assert!(share_allowed(0, 7421).is_err());
+        assert!(share_allowed(crate::browser::LB_PORT, 7421).is_err());
+        assert!(share_allowed(crate::browser::LB_PORT + 3, 7421).is_err());
+        assert!(share_allowed(5199, 7421).is_ok());
+    }
+
+    #[test]
+    fn share_refuses_a_port_with_nothing_listening() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = l.local_addr().unwrap().port();
+        assert!(listening(free));
+        drop(l);
+        let e = share_local_port(free).unwrap_err();
+        assert!(e.contains("nothing is listening"), "{e}");
     }
 
     #[test]

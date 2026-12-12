@@ -56,8 +56,10 @@ pub const SEARCH_TOOL: &str = "search_sessions";
 pub const USAGE_TOOL: &str = "usage_status";
 /// Show an image file from disk in the assistant's reply (and on paired bridges).
 pub const SHOW_IMAGE_TOOL: &str = "show_image";
+/// Put a localhost port on the server's tailnet so the user can open it.
+pub const SHARE_PORT_TOOL: &str = "share_port";
 /// Tools this server adds to the engine's tool budget.
-pub const TOOL_COUNT: usize = 14;
+pub const TOOL_COUNT: usize = 15;
 /// Claude's tool ids, pre-approved: ask_user is itself the question, and
 /// session/mcp tools are explicit.
 pub const CLAUDE_TOOL_ID: &str = "mcp__vicuna-mcp__ask_user";
@@ -74,6 +76,7 @@ pub const CLAUDE_OVERVIEW_TOOL_ID: &str = "mcp__vicuna-mcp__session_overview";
 pub const CLAUDE_SEARCH_TOOL_ID: &str = "mcp__vicuna-mcp__search_sessions";
 pub const CLAUDE_USAGE_TOOL_ID: &str = "mcp__vicuna-mcp__usage_status";
 pub const CLAUDE_SHOW_IMAGE_TOOL_ID: &str = "mcp__vicuna-mcp__show_image";
+pub const CLAUDE_SHARE_PORT_TOOL_ID: &str = "mcp__vicuna-mcp__share_port";
 
 /// The ask card's "Answer later" sentinel: the waiting ask_user call returns
 /// at once and the answer reaches the session later as a message.
@@ -112,7 +115,8 @@ message in this session later (check back on slow work, follow up at a time the 
 reaches the lead as a message when its turn ends. `usage_status` reads each installed harness's remaining subscription \
 quota and reset time (cached ~60 s). Check it before starting an expensive worker session so you pick a harness with \
 headroom, and after a harness call fails with a limit/usage error so you can explain it (e.g. \"Claude is at its limit \
-until 18:00\") or switch harnesses.";
+until 18:00\") or switch harnesses. `share_port` turns a localhost port you started (a dev server, a preview) into an \
+HTTPS URL on the user's tailnet; give the user that URL instead of a localhost one, which only works on this machine.";
 
 #[cfg(feature = "desktop")]
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
@@ -1076,6 +1080,75 @@ fn search_schema() -> Value {
             "required": ["query"]
         }
     })
+}
+
+fn share_port_schema() -> Value {
+    json!({
+        "name": SHARE_PORT_TOOL,
+        "title": "Share a localhost port",
+        "description": "Make a localhost port on this machine (a dev server, preview or app you started) reachable for the user from their own devices: runs `tailscale serve` for it and returns an https://<host>.ts.net:<port> URL that only devices on the user's tailnet can open. The user is often on another device, so localhost/127.0.0.1 links do not work for them: call this and hand out the returned URL (append `path` for a specific page). Something must already be listening on the port. Refuses Vicuna's own server and browser-engine ports. Fails when tailscale is not installed or MagicDNS/HTTPS is off; say so instead of giving a localhost link. Dev servers that check the Host header (Vite) need `.ts.net` in their allowed hosts. The share stays until stopped: when the user no longer needs it, call again with `action: \"stop\"` (and `action: \"list\"` shows what is shared).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["share", "stop", "list"], "description": "share (default): share `port` and return its URL; stop: stop sharing `port`; list: show current shares." },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "The localhost port (needed for share and stop)." },
+                "path": { "type": "string", "description": "Optional path (and query) to append, e.g. /problems/two-sum." }
+            }
+        }
+    })
+}
+
+/// `share_port`: backend-side, like `usage_status`, so it works headless.
+async fn share_port(args: &Value) -> Value {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("share");
+    if action == "list" {
+        return match tokio::task::spawn_blocking(crate::tailscale::list_local_shares).await {
+            Ok(Ok(v)) if v.is_empty() => text_result("No localhost ports are shared on the tailnet.", false),
+            Ok(Ok(v)) => {
+                let lines: Vec<String> = v.iter().map(|(h, l)| format!("localhost:{l} -> https port {h}")).collect();
+                text_result(&format!("Shared on the tailnet:\n{}", lines.join("\n")), false)
+            }
+            Ok(Err(e)) => text_result(&format!("Could not list shares: {e}"), true),
+            Err(e) => text_result(&e.to_string(), true),
+        };
+    }
+    if action != "share" && action != "stop" {
+        return text_result("`action` must be share, stop or list.", true);
+    }
+    let Some(port) = args.get("port").and_then(Value::as_u64).filter(|p| (1..=65535).contains(p)).map(|p| p as u16) else {
+        return text_result("share_port needs a `port` between 1 and 65535.", true);
+    };
+    if action == "stop" {
+        return match tokio::task::spawn_blocking(move || crate::tailscale::unshare_local_port(port)).await {
+            Ok(Ok(v)) if v.is_empty() => text_result(&format!("localhost:{port} was not shared."), false),
+            Ok(Ok(_)) => text_result(&format!("Stopped sharing localhost:{port}."), false),
+            Ok(Err(e)) => text_result(&format!("Could not stop sharing localhost:{port}: {e}"), true),
+            Err(e) => text_result(&e.to_string(), true),
+        };
+    }
+    match tokio::task::spawn_blocking(move || crate::tailscale::share_local_port(port)).await {
+        Ok(Ok(base)) => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+            let url = share_url(&base, path);
+            text_result(
+                &format!("localhost:{port} is shared on the user's tailnet: {url}\nGive the user this URL (not the localhost one). When they no longer need it, stop it with share_port action \"stop\"."),
+                false,
+            )
+        }
+        Ok(Err(e)) => text_result(&format!("Could not share localhost:{port}: {e}"), true),
+        Err(e) => text_result(&e.to_string(), true),
+    }
+}
+
+/// `base` (https://host:port) plus an optional path, slash-joined.
+fn share_url(base: &str, path: &str) -> String {
+    if path.is_empty() {
+        format!("{base}/")
+    } else if path.starts_with('/') || path.starts_with('?') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
+    }
 }
 
 fn usage_schema() -> Value {
@@ -2424,6 +2497,7 @@ async fn handle_rpc(
             with_caller_arg(overview_schema()),
             with_caller_arg(search_schema()),
             with_caller_arg(usage_schema()),
+            with_caller_arg(share_port_schema()),
             manage_mcp_schema(),
             with_caller_arg(manage_skills_schema()),
             with_caller_arg(schedule_schema()),
@@ -2446,6 +2520,7 @@ async fn handle_rpc(
                 (t, OVERVIEW_TOOL) => if may_read_other(t, "__all__").await { session_overview(&args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
                 (t, SEARCH_TOOL) => if remote_server(&args).is_some() || may_read_other(t, "__all__").await { search_sessions(t, &args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
                 (_, USAGE_TOOL) => usage_status(&args).await,
+                (_, SHARE_PORT_TOOL) => share_port(&args).await,
                 (_, MANAGE_MCP_TOOL) => manage_mcp(target, &args).await,
                 (_, MANAGE_SKILLS_TOOL) => manage_skills(target, &args).await,
                 (None, TOOL_NAME) => text_result("No Vicuna Work turn is running for this chat, so the question cannot be shown.", true),
@@ -3444,7 +3519,7 @@ mod tests {
         assert_eq!(tools[0]["name"], TOOL_NAME);
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["question"]));
         let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, vec![TOOL_NAME, GET_SESSION_TOOL, READ_SESSION_TOOL, READ_ATTACHMENT_TOOL, SHOW_IMAGE_TOOL, LIST_SESSIONS_TOOL, OVERVIEW_TOOL, SEARCH_TOOL, USAGE_TOOL, MANAGE_MCP_TOOL, MANAGE_SKILLS_TOOL, SCHEDULE_TOOL, MANAGE_SESSIONS_TOOL, MANAGE_SCHEDULE_TOOL]);
+        assert_eq!(names, vec![TOOL_NAME, GET_SESSION_TOOL, READ_SESSION_TOOL, READ_ATTACHMENT_TOOL, SHOW_IMAGE_TOOL, LIST_SESSIONS_TOOL, OVERVIEW_TOOL, SEARCH_TOOL, USAGE_TOOL, SHARE_PORT_TOOL, MANAGE_MCP_TOOL, MANAGE_SKILLS_TOOL, SCHEDULE_TOOL, MANAGE_SESSIONS_TOOL, MANAGE_SCHEDULE_TOOL]);
         for tool in tools.as_array().unwrap() {
             let bytes = serde_json::to_string(tool).unwrap().len();
             assert!(bytes <= 3200, "tool {} schema is {} bytes (> 3200)", tool["name"], bytes);
@@ -3969,4 +4044,31 @@ mod tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod share_port_tests {
+    use super::*;
+
+    #[test]
+    fn share_url_joins_paths() {
+        assert_eq!(share_url("https://h.ts.net:1234", ""), "https://h.ts.net:1234/");
+        assert_eq!(share_url("https://h.ts.net:1234", "/a?b=1"), "https://h.ts.net:1234/a?b=1");
+        assert_eq!(share_url("https://h.ts.net:1234", "a/b"), "https://h.ts.net:1234/a/b");
+        assert_eq!(share_url("https://h.ts.net:1234", "?x=1"), "https://h.ts.net:1234?x=1");
+    }
+
+    #[tokio::test]
+    async fn share_port_rejects_bad_ports_before_io() {
+        let r = share_port(&json!({})).await;
+        assert_eq!(r["isError"], true);
+        let r = share_port(&json!({ "port": 70000 })).await;
+        assert_eq!(r["isError"], true);
+        let r = share_port(&json!({ "port": crate::browser::LB_PORT })).await;
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("browser engine"));
+        let r = share_port(&json!({ "action": "stop", "port": crate::browser::LB_PORT })).await;
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("browser engine"));
+        let r = share_port(&json!({ "action": "nope", "port": 1234 })).await;
+        assert_eq!(r["isError"], true);
+    }
 }

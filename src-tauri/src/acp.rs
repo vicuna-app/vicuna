@@ -1571,6 +1571,7 @@ Use your own built-in tools to inspect and change files and run commands. The wo
 - To check back later (a slow deploy or CI run, a follow-up the user asks for at a certain time), call `schedule_wakeup` on vicuna-mcp with a `message` for yourself and `in_minutes` or a local `at` time, then end your turn: Vicuna sends that message into this session at the time.\n\
 - To show the user an image you generated, edited, rendered or captured, call `show_image` on vicuna-mcp with its `path` (and an optional `caption`): it appears in your reply in the chat and on the user's paired Telegram/Discord/Slack.\n\
 - Before starting an expensive worker session (or when a harness call fails with a quota/limit error), call `usage_status` on vicuna-mcp to see each harness's remaining quota and reset time, and pick one that has quota left.\n\
+- The user may be on another device, where localhost links do not open. To give them a page you serve on a local port (a dev server, preview), call `share_port` on vicuna-mcp with the `port` (and optional `path`) and share the URL it returns; stop it with `action: \"stop\"` once they are done.\n\
 {session_info}\n{skills}{goal}",
         goal = goal
             .filter(|g| !g.trim().is_empty())
