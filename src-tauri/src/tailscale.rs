@@ -263,6 +263,21 @@ fn resolve_proxies(shares: Vec<(u16, u16)>, proxies: &std::collections::HashMap<
     out
 }
 
+/// HTTPS ports serving local `port`: directly, through a running proxy, or
+/// through a dead proxy left from before a server restart (the `port`-numbered
+/// entry whose loopback backend nobody answers on), so `stop` still works
+/// after a restart.
+fn shares_of(shares: &[(u16, u16)], port: u16, proxies: &std::collections::HashMap<u16, u16>, alive: impl Fn(u16) -> bool) -> Vec<u16> {
+    let mut out: Vec<u16> = shares
+        .iter()
+        .filter(|(h, l)| proxies.get(l).copied().unwrap_or(*l) == port || (*h == port && !proxies.contains_key(l) && !alive(*l)))
+        .map(|(h, _)| *h)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// `share_port {action: "list"}`: (https port, local port).
 pub fn list_local_shares(proxies: &std::collections::HashMap<u16, u16>) -> Result<Vec<(u16, u16)>, String> {
     Ok(resolve_proxies(local_shares(&serve_status(&locate()?)), proxies))
@@ -275,7 +290,7 @@ pub fn list_local_shares(proxies: &std::collections::HashMap<u16, u16>) -> Resul
 pub fn unshare_local_port(port: u16, proxies: &std::collections::HashMap<u16, u16>) -> Result<Vec<u16>, String> {
     share_allowed(port, SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed))?;
     let ts = locate()?;
-    let https: Vec<u16> = resolve_proxies(local_shares(&serve_status(&ts)), proxies).into_iter().filter(|(_, l)| *l == port).map(|(h, _)| h).collect();
+    let https = shares_of(&local_shares(&serve_status(&ts)), port, proxies, listening);
     for h in &https {
         run_ok(&mut tailscale_cmd(&ts, &["serve", &format!("--https={h}"), "off"]))?;
     }
@@ -383,6 +398,17 @@ mod tests {
         assert_eq!(pick_local_https_port(&proxied, 5199, 42000, |p| p != 41000), 5199); // stale: re-point
         assert_eq!(pick_local_https_port(&proxied, 5199, 42000, live), 8443); // live foreign share kept
         assert_eq!(pick_local_https_port(&proxied, 6000, 42001, |_| false), 6000);
+    }
+
+    #[test]
+    fn stop_finds_direct_proxied_and_stale_shares() {
+        let proxies: std::collections::HashMap<u16, u16> = [(41000, 5199)].into_iter().collect();
+        let shares = [(5199, 41000), (8450, 5199), (6000, 43000), (8446, 7421)];
+        assert_eq!(shares_of(&shares, 5199, &proxies, |_| true), vec![5199, 8450]);
+        // after a restart: no running proxy, dead backend on the same-numbered entry
+        assert_eq!(shares_of(&shares, 6000, &Default::default(), |_| false), vec![6000]);
+        assert!(shares_of(&shares, 6000, &Default::default(), |_| true).is_empty()); // live foreign share kept
+        assert!(shares_of(&shares, 7421, &Default::default(), |_| true) == vec![8446]);
     }
 
     #[test]

@@ -37,10 +37,15 @@ pub fn running() -> HashMap<u16, u16> {
     with_proxies(|m| m.iter().filter(|(_, (_, h))| !h.is_finished()).map(|(t, (p, _))| (*p, *t)).collect())
 }
 
-/// The proxy for `target`, started on first use.
-pub async fn ensure(target: u16) -> Result<u16, String> {
+/// Serializes `ensure`, so two shares of one port can't each start a proxy
+/// and abort the one the other just pointed tailscale at.
+static ENSURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The proxy for `target` and whether this call started it.
+pub async fn ensure(target: u16) -> Result<(u16, bool), String> {
+    let _guard = ENSURE_LOCK.lock().await;
     if let Some(p) = with_proxies(|m| m.get(&target).filter(|(_, h)| !h.is_finished()).map(|(p, _)| *p)) {
-        return Ok(p);
+        return Ok((p, false));
     }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("share proxy: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -50,7 +55,7 @@ pub async fn ensure(target: u16) -> Result<u16, String> {
             old.abort();
         }
     });
-    Ok(port)
+    Ok((port, true))
 }
 
 /// Stop the proxy for `target` (no-op when none runs).
@@ -62,7 +67,14 @@ pub fn stop(target: u16) {
 
 async fn accept_loop(listener: tokio::net::TcpListener, target: u16) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            // e.g. EMFILE: back off instead of spinning a core
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| forward(req, target));
             let _ = hyper::server::conn::http1::Builder::new()
@@ -98,8 +110,7 @@ fn to_public(value: &str, public: &str, target: u16) -> Option<String> {
 /// Rewrite the request head in place; returns the public host it came in on.
 fn rewrite_request(headers: &mut hyper::HeaderMap, target: u16) -> String {
     let public = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(HOST))
+        .get(HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -112,7 +123,6 @@ fn rewrite_request(headers: &mut hyper::HeaderMap, target: u16) -> String {
             headers.insert(name, v);
         }
     }
-    headers.remove("x-forwarded-host");
     public
 }
 
@@ -161,9 +171,11 @@ async fn forward(mut req: hyper::Request<hyper::body::Incoming>, target: u16) ->
 /// the proxy, point tailscale at it. Returns `https://<MagicDNS>:<p>`.
 pub async fn share(port: u16) -> Result<String, String> {
     tokio::task::spawn_blocking(move || crate::tailscale::check_shareable(port)).await.map_err(|e| e.to_string())??;
-    let proxy = ensure(port).await?;
+    let (proxy, started) = ensure(port).await?;
     let result = tokio::task::spawn_blocking(move || crate::tailscale::expose_via_proxy(port, proxy)).await.map_err(|e| e.to_string())?;
-    if result.is_err() {
+    // only undo a proxy this call started: an existing one still serves a
+    // working share whose tailscale entry points at it
+    if result.is_err() && started {
         stop(port);
     }
     result
@@ -242,8 +254,9 @@ mod tests {
             }
         });
 
-        let proxy = ensure(target).await.unwrap();
-        assert_eq!(ensure(target).await.unwrap(), proxy, "reused");
+        let (proxy, started) = ensure(target).await.unwrap();
+        assert!(started);
+        assert_eq!(ensure(target).await.unwrap(), (proxy, false), "reused");
         assert_eq!(running().get(&proxy), Some(&target));
 
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
