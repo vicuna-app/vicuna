@@ -144,7 +144,7 @@ pub fn run(o: ServeOpts, open: bool) {
         println!("{line}");
     }
     if cfg.tailscale {
-        match crate::cli::tailscale_expose(addr.port(), cfg.https_port) {
+        match vicuna_lib::tailscale::tailscale_expose(addr.port(), cfg.https_port) {
             Ok(url) => {
                 println!("  Tailnet: {url}   (desktop app, with the token above)");
                 if cfg.web.is_some() {

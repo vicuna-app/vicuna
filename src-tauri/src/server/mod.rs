@@ -1108,6 +1108,16 @@ async fn dispatch(
         }
         // the registry itself: every action this server answers
         "api_actions" => Ok(serde_json::json!(API_ACTIONS)),
+        // a remote window opening a `localhost:<port>` link (Browser tab's
+        // open-in-browser): put that port on the tailnet via `tailscale
+        // serve` and hand back the HTTPS origin to open instead
+        "port_expose" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).ok_or("port_expose needs a port")? as u16;
+            let url = tokio::task::spawn_blocking(move || crate::tailscale::share_local_port(port))
+                .await
+                .map_err(|e| e.to_string())??;
+            Ok(serde_json::json!({ "url": url }))
+        }
         _ => Err(format!("unknown bridge command {cmd}")),
     }
 }
@@ -1664,6 +1674,7 @@ pub const API_ACTIONS: &[&str] = &[
     "schedule_put",
     "schedule_remove",
     "server_info",
+    "port_expose",
     "server_read_attachment",
     "server_search_chats",
     "server_upgrade",
@@ -1768,6 +1779,7 @@ pub async fn bind(cfg: &Config) -> Result<Bound, String> {
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("bind {addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    crate::tailscale::set_server_port(addr.port());
     let state = Arc::new(state);
     if state.db.is_some() {
         // server mode: scheduled sends and MCP wake-ups run with no window
@@ -2316,3 +2328,4 @@ mod web_route_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

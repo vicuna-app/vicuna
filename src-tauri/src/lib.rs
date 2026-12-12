@@ -36,6 +36,7 @@ pub mod attachments;
 pub mod git_panel;
 pub mod server_store;
 pub mod servers;
+pub mod tailscale;
 pub mod server;
 pub mod whisper;
 pub mod plugins;

@@ -116,6 +116,16 @@ export function isServerBacked(): boolean {
   return TRANSPORT !== null;
 }
 
+/** The backend runs on another machine: a remote server window, or the web
+ *  UI opened from a non-loopback address (`vicuna serve` over Tailscale).
+ *  `localhost` links then name that machine, not this one. */
+export function backendIsElsewhere(): boolean {
+  if (isRemoteServer()) return true;
+  if (typeof window === "undefined" || !webOrigin()) return false;
+  const h = window.location.hostname.toLowerCase();
+  return !(h === "localhost" || h === "[::1]" || h === "::1" || /^127\./.test(h) || h.endsWith(".localhost"));
+}
+
 /** Desktop app pointed at a remote server (backend calls go there). */
 export function isRemoteServer(): boolean {
   return ACTIVE_SERVER !== null;
