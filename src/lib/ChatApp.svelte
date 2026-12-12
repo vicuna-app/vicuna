@@ -694,6 +694,27 @@
     isPinned = followAfterScroll(isPinned, messagesEl, draggingScrollbar);
     if (isPinned) scrollBottom();
     maybeLoadEarlier();
+    showFloatingDate();
+  }
+
+  /** Signal-style floating day pill: while scrolling, show the day of the
+   *  log at the top of the viewport; fade out shortly after scrolling stops. */
+  let floatingDate = $state<string | null>(null);
+  let floatingDateVisible = $state(false);
+  let floatingDateTimer: ReturnType<typeof setTimeout> | null = null;
+  function showFloatingDate() {
+    const el = messagesEl;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top + 8;
+    let label: string | null = null;
+    for (const sep of el.querySelectorAll<HTMLElement>(".date-sep")) {
+      if (sep.getBoundingClientRect().top > top) break;
+      label = sep.textContent;
+    }
+    floatingDate = label;
+    floatingDateVisible = label != null;
+    if (floatingDateTimer) clearTimeout(floatingDateTimer);
+    floatingDateTimer = setTimeout(() => { floatingDateVisible = false; }, 2000);
   }
 
   /** add a page of earlier messages when the reader nears the top (or the
@@ -7716,6 +7737,7 @@
   });
 
   onDestroy(() => {
+    if (floatingDateTimer) clearTimeout(floatingDateTimer);
     warmCancelled = true;
     cancelHoverPrefetch();
     if (scrollFrame) cancelAnimationFrame(scrollFrame);
@@ -8389,6 +8411,9 @@
         ontouchmove={onMessagesTouchMove}
         onpointerdown={onMessagesPointerDown}
       >
+        <div class="date-float-anchor" aria-hidden="true">
+          <div class="date-float" class:show={floatingDateVisible} data-testid="floating-date">{floatingDate ?? ""}</div>
+        </div>
         {#if forkInfo && forkNoteIndex == null}
           {@render forkNote(forkInfo.title, forkInfo.id, "Continue from chat")}
         {/if}
@@ -9863,6 +9888,10 @@
   .skel-note { margin-top: 8px; font-size: 11px; color: var(--faint); padding: 0 4px; }
   .earlier-note { text-align: center; font-size: 12px; color: var(--muted, #888); padding: 8px 0 4px; }
   /* Signal-style day pill: quieter than any bubble, centered over the thread */
+  .date-float-anchor { position: sticky; top: 0; height: 0; margin-bottom: -14px; z-index: 5; display: flex; justify-content: center; pointer-events: none; overflow: visible; }
+  .date-float { margin-top: 10px; height: fit-content; font-size: 13px; font-weight: 600; color: var(--text, inherit); background: color-mix(in srgb, var(--bg, #fff) 88%, transparent); backdrop-filter: blur(6px); border: 1px solid var(--border, transparent); border-radius: 999px; padding: 4px 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); opacity: 0; transform: translateY(-4px); transition: opacity 0.25s ease, transform 0.25s ease; }
+  .date-float.show { opacity: 1; transform: none; }
+  .date-float:empty { display: none; }
   .date-sep { align-self: center; text-align: center; font-size: 11.5px; font-weight: 500; letter-spacing: 0.01em; color: var(--muted-2, var(--muted, #888)); background: var(--item-bg, var(--hover, transparent)); border: 1px solid var(--border, transparent); border-radius: 999px; padding: 3px 10px; margin: 10px auto 2px; width: fit-content; }
   .skel-thread { display: flex; flex-direction: column; gap: 22px; padding: 24px 0; max-width: 760px; width: 100%; margin: 0 auto; }
   .skel-bubble { align-self: flex-end; height: 38px; border-radius: 14px; }
