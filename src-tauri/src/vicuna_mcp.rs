@@ -1086,7 +1086,7 @@ fn share_port_schema() -> Value {
     json!({
         "name": SHARE_PORT_TOOL,
         "title": "Share a localhost port",
-        "description": "Make a localhost port on this machine (a dev server, preview or app you started) reachable for the user from their own devices: runs `tailscale serve` for it and returns an https://<host>.ts.net:<port> URL that only devices on the user's tailnet can open. The user is often on another device, so localhost/127.0.0.1 links do not work for them: call this and hand out the returned URL (append `path` for a specific page). Something must already be listening on the port. Refuses Vicuna's own server and browser-engine ports. Fails when tailscale is not installed or MagicDNS/HTTPS is off; say so instead of giving a localhost link. Dev servers that check the Host header (Vite) need `.ts.net` in their allowed hosts. The share stays until stopped: when the user no longer needs it, call again with `action: \"stop\"` (and `action: \"list\"` shows what is shared).",
+        "description": "Make a localhost port on this machine (a dev server, preview or app you started) reachable for the user from their own devices: runs `tailscale serve` for it and returns an https://<host>.ts.net:<port> URL that only devices on the user's tailnet can open. The user is often on another device, so localhost/127.0.0.1 links do not work for them: call this and hand out the returned URL (append `path` for a specific page). Something must already be listening on the port. Refuses Vicuna's own server and browser-engine ports. Fails when tailscale is not installed or MagicDNS/HTTPS is off; say so instead of giving a localhost link. Requests reach the port as `localhost`, so dev servers with a Host check (Vite) work unchanged. The share stays until stopped: when the user no longer needs it, call again with `action: \"stop\"` (and `action: \"list\"` shows what is shared).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1102,14 +1102,13 @@ fn share_port_schema() -> Value {
 async fn share_port(args: &Value) -> Value {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("share");
     if action == "list" {
-        return match tokio::task::spawn_blocking(crate::tailscale::list_local_shares).await {
-            Ok(Ok(v)) if v.is_empty() => text_result("No localhost ports are shared on the tailnet.", false),
-            Ok(Ok(v)) => {
+        return match crate::share_proxy::list().await {
+            Ok(v) if v.is_empty() => text_result("No localhost ports are shared on the tailnet.", false),
+            Ok(v) => {
                 let lines: Vec<String> = v.iter().map(|(h, l)| format!("localhost:{l} -> https port {h}")).collect();
                 text_result(&format!("Shared on the tailnet:\n{}", lines.join("\n")), false)
             }
-            Ok(Err(e)) => text_result(&format!("Could not list shares: {e}"), true),
-            Err(e) => text_result(&e.to_string(), true),
+            Err(e) => text_result(&format!("Could not list shares: {e}"), true),
         };
     }
     if action != "share" && action != "stop" {
@@ -1119,15 +1118,14 @@ async fn share_port(args: &Value) -> Value {
         return text_result("share_port needs a `port` between 1 and 65535.", true);
     };
     if action == "stop" {
-        return match tokio::task::spawn_blocking(move || crate::tailscale::unshare_local_port(port)).await {
-            Ok(Ok(v)) if v.is_empty() => text_result(&format!("localhost:{port} was not shared."), false),
-            Ok(Ok(_)) => text_result(&format!("Stopped sharing localhost:{port}."), false),
-            Ok(Err(e)) => text_result(&format!("Could not stop sharing localhost:{port}: {e}"), true),
-            Err(e) => text_result(&e.to_string(), true),
+        return match crate::share_proxy::unshare(port).await {
+            Ok(v) if v.is_empty() => text_result(&format!("localhost:{port} was not shared."), false),
+            Ok(_) => text_result(&format!("Stopped sharing localhost:{port}."), false),
+            Err(e) => text_result(&format!("Could not stop sharing localhost:{port}: {e}"), true),
         };
     }
-    match tokio::task::spawn_blocking(move || crate::tailscale::share_local_port(port)).await {
-        Ok(Ok(base)) => {
+    match crate::share_proxy::share(port).await {
+        Ok(base) => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
             let url = share_url(&base, path);
             text_result(
@@ -1135,8 +1133,7 @@ async fn share_port(args: &Value) -> Value {
                 false,
             )
         }
-        Ok(Err(e)) => text_result(&format!("Could not share localhost:{port}: {e}"), true),
-        Err(e) => text_result(&e.to_string(), true),
+        Err(e) => text_result(&format!("Could not share localhost:{port}: {e}"), true),
     }
 }
 

@@ -1113,9 +1113,7 @@ async fn dispatch(
         // serve` and hand back the HTTPS origin to open instead
         "port_expose" => {
             let port = args.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)).ok_or("port_expose needs a port")? as u16;
-            let url = tokio::task::spawn_blocking(move || crate::tailscale::share_local_port(port))
-                .await
-                .map_err(|e| e.to_string())??;
+            let url = crate::share_proxy::share(port).await?;
             Ok(serde_json::json!({ "url": url }))
         }
         _ => Err(format!("unknown bridge command {cmd}")),
