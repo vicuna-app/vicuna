@@ -5372,23 +5372,30 @@
     const server = activeServer;
     const { invoke } = await import("@tauri-apps/api/core");
     const errText = (e: any) => (typeof e === "string" ? e : (e?.message ?? String(e)));
-    const baseName = (p: string) => p.split("/").filter(Boolean).pop() || p;
+    // servers on Windows report `a\b` paths
+    const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+    const norm = (p: string) => p.replace(/\\/g, "/");
     // drop items already inside another selected folder
-    const top = items.filter((it) => !items.some((o) => o !== it && o.isDir && it.path.startsWith(o.path + "/")));
+    const top = items.filter((it) => !items.some((o) => o !== it && o.isDir && norm(it.path).startsWith(norm(o.path) + "/")));
     const multi = top.length > 1;
     const label = multi ? `${top.length} items` : baseName(top[0].path);
     const dl = { done: 0, total: 0, bytes: 0, totalBytes: 0, current: "Listing files…", target: label, failed: 0, cancel: false };
     expDownload = dl;
     const files: { path: string; rel: string; size: number }[] = [];
     const errors: string[] = [];
+    const MAX_FILES = 5000;
+    // set when a listing hit its cap (older servers stop at 500 per folder)
+    let truncated = false;
     try {
       const walk = async (dir: string, relBase: string) => {
-        if (files.length >= 5000 || expDownload?.cancel) return;
-        const ents = await invokeOrBridge<{ name: string; path: string; is_dir: boolean; size?: number | null }[]>("work_list_dir", { root, path: dir });
+        if (files.length >= MAX_FILES) truncated = true;
+        if (files.length >= MAX_FILES || expDownload?.cancel) return;
+        const ents = await invokeOrBridge<{ name: string; path: string; is_dir: boolean; size?: number | null }[]>("work_list_dir", { root, path: dir, limit: MAX_FILES });
+        if (ents.length === 500 || ents.length >= MAX_FILES) truncated = true;
         for (const en of ents) {
           const rel = relBase ? `${relBase}/${en.name}` : en.name;
           if (en.is_dir) await walk(en.path, rel);
-          else if (files.length < 5000) files.push({ path: en.path, rel, size: en.size ?? 0 });
+          else if (files.length < MAX_FILES) files.push({ path: en.path, rel, size: en.size ?? 0 });
         }
       };
       for (const it of top) {
@@ -5404,6 +5411,11 @@
     if (expDownload.cancel) {
       expDownload = null;
       flashExpNotice("Download cancelled");
+      return;
+    }
+    if (!files.length) {
+      expDownload = null;
+      flashExpNotice(multi ? "Nothing to download: the selected folders are empty." : `Nothing to download: ${label} is empty.`);
       return;
     }
     let base: string;
@@ -5472,7 +5484,8 @@
         }
       : null;
     if (ok > 0) clearExpSelect();
-    flashExpNotice(errors.length ? `${head} · ${errors.length} failed (${errors[0]}${errors.length > 1 ? ", …" : ""})` : head, action ? 10000 : errors.length ? 9000 : 4500, action);
+    const warn = truncated && !fin.cancel ? " · some folders were too large and may be incomplete" : "";
+    flashExpNotice(errors.length ? `${head}${warn} · ${errors.length} failed (${errors[0]}${errors.length > 1 ? ", …" : ""})` : head + warn, action ? 10000 : errors.length ? 9000 : 4500, action);
   }
 
   function cancelExpDownload() {
@@ -9524,7 +9537,7 @@
       {expDownload}
       onCancelExpDownload={cancelExpDownload}
       {expSelected}
-      onToggleExpSelect={toggleExpSelect}
+      onToggleExpSelect={onServer ? toggleExpSelect : null}
       onClearExpSelect={clearExpSelect}
       onOpenInEditor={openInEditor}
       onRevealWorkPath={revealWorkPath}

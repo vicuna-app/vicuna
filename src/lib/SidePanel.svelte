@@ -148,7 +148,8 @@
     expDownload: { done: number; total: number; bytes: number; totalBytes: number; current: string; target: string; failed: number; cancel: boolean } | null;
     onCancelExpDownload: () => void;
     expSelected: { path: string; isDir: boolean }[];
-    onToggleExpSelect: (path: string, isDir: boolean) => void;
+    /** null = multi-select off (only server windows can act on a selection) */
+    onToggleExpSelect: ((path: string, isDir: boolean) => void) | null;
     onClearExpSelect: () => void;
     onOpenInEditor: (path: string) => Promise<void>;
     onRevealWorkPath: (path: string) => Promise<void>;
@@ -443,7 +444,7 @@
                   data-testid="explorer-dir"
                   title={e.path}
                   onclick={(ev) => {
-                    if (ev.metaKey || ev.ctrlKey) return onToggleExpSelect(e.path, true);
+                    if ((ev.metaKey || ev.ctrlKey) && onToggleExpSelect) return onToggleExpSelect(e.path, true);
                     onClearExpSelect();
                     onToggleExplorerDir(e.path);
                   }}
@@ -461,7 +462,7 @@
                   data-testid="explorer-file"
                   title={e.path}
                   onclick={(ev) => {
-                    if (ev.metaKey || ev.ctrlKey) return onToggleExpSelect(e.path, false);
+                    if ((ev.metaKey || ev.ctrlKey) && onToggleExpSelect) return onToggleExpSelect(e.path, false);
                     onClearExpSelect();
                     void onOpenInEditor(e.path);
                   }}

@@ -227,7 +227,8 @@ pub struct WorkDirEntry {
 
 /// List a workspace-relative directory (default: root). Deny hidden dirs
 /// are still listed — the model decides what matters.
-pub async fn work_list_dir_logic(root: String, path: Option<String>) -> Result<Vec<WorkDirEntry>, String> {
+/// `limit` caps the entries returned (default 500, max 10000).
+pub async fn work_list_dir_logic(root: String, path: Option<String>, limit: Option<usize>) -> Result<Vec<WorkDirEntry>, String> {
     let canon = work_canonical_root(root.trim())?;
     let dir = work_join_allow_temp(&canon, path.as_deref().unwrap_or(""))?;
     if !dir.is_dir() {
@@ -235,7 +236,7 @@ pub async fn work_list_dir_logic(root: String, path: Option<String>) -> Result<V
     }
     let mut out: Vec<WorkDirEntry> = Vec::new();
     let rd = std::fs::read_dir(&dir).map_err(|e| format!("cannot list folder: {e}"))?;
-    for ent in rd.take(500) {
+    for ent in rd.take(limit.unwrap_or(500).clamp(1, 10_000)) {
         let ent = ent.map_err(|e| format!("cannot list folder: {e}"))?;
         let ft = ent.file_type().map_err(|e| format!("cannot list folder: {e}"))?;
         let name = ent.file_name().to_string_lossy().to_string();
@@ -1027,8 +1028,8 @@ pub async fn work_exec_logic(root: String, command: String, timeout_ms: Option<u
 /// preserve the exact command names the frontend invokes — the IPC contract
 /// is unchanged.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub(crate) async fn work_list_dir(root: String, path: Option<String>) -> Result<Vec<WorkDirEntry>, String> {
-    work_list_dir_logic(root, path).await
+pub(crate) async fn work_list_dir(root: String, path: Option<String>, limit: Option<usize>) -> Result<Vec<WorkDirEntry>, String> {
+    work_list_dir_logic(root, path, limit).await
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

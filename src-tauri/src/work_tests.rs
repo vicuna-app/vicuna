@@ -332,7 +332,7 @@ mod work_tests {
             .await
             .unwrap();
         assert_eq!(read.content, "{\"ok\":true}");
-        let listed = work_list_dir_logic(root.clone(), Some(scratch.to_string_lossy().to_string()))
+        let listed = work_list_dir_logic(root.clone(), Some(scratch.to_string_lossy().to_string()), None)
             .await
             .unwrap();
         assert!(listed.iter().any(|e| e.name == "spec.json"));
@@ -396,7 +396,7 @@ mod work_tests {
         work_write_file(root.clone(), "hello.py".into(), "print('hi')\n".into())
             .await
             .unwrap();
-        let entries = work_list_dir(root.clone(), None).await.unwrap();
+        let entries = work_list_dir(root.clone(), None, None).await.unwrap();
         assert!(entries.iter().any(|e| e.name == "hello.py" && !e.is_dir));
         let content = work_read_file(root.clone(), "hello.py".into(), None, None, None)
             .await
