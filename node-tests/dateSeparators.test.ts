@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dateSeparators } from "../src/lib/dateSeparators.ts";
+import { dateSeparators, dayLabels } from "../src/lib/dateSeparators.ts";
 
 const at = (y: number, mo: number, d: number, h = 12, mi = 0): number =>
   new Date(y, mo, d, h, mi).getTime();
@@ -117,4 +117,18 @@ test("custom Today/Yesterday labels are honored", () => {
     { now, todayLabel: "Heute", yesterdayLabel: "Gestern" }
   );
   assert.deepEqual(labels, ["Heute", "Gestern"]);
+});
+
+test("dayLabels names every row's day, even when its separator lies above the window", () => {
+  const now = at(2026, 10, 6);
+  // the window starts mid-day: the previous message is today, so no pill renders
+  const opts = { now, previous: { createdAt: at(2026, 10, 6, 8) } };
+  const rows = [{ createdAt: at(2026, 10, 6, 9) }, {}, { createdAt: at(2026, 10, 6, 10) }];
+  assert.deepEqual(dateSeparators(rows, opts), [null, null, null]);
+  assert.deepEqual(dayLabels(rows, opts), ["Today", "Today", "Today"]);
+  assert.deepEqual(
+    dayLabels([{ createdAt: at(2026, 10, 5) }, {}, { createdAt: at(2026, 10, 6) }], { now }),
+    ["Yesterday", "Yesterday", "Today"]
+  );
+  assert.deepEqual(dayLabels([{}, {}], { now }), [null, null]);
 });

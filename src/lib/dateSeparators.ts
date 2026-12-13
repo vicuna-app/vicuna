@@ -72,3 +72,24 @@ export function dateSeparators(
   }
   return labels;
 }
+
+/**
+ * The day label of every row, aligned by index: a row without its own
+ * timestamp inherits the last known day (starting from `previous`). Used by
+ * the floating pill, which must name the visible day even when that day's
+ * separator lies outside the rendered window.
+ */
+export function dayLabels(
+  messages: readonly DatedMessage[],
+  opts: DateSeparatorOptions = {}
+): Array<string | null> {
+  const now = opts.now ?? Date.now();
+  let previous = timestampOf(opts.previous?.createdAt);
+  let current = previous != null ? formatDateLabel(previous, now, opts) : null;
+  return messages.map((m) => {
+    const ts = timestampOf(m?.createdAt);
+    if (ts != null && (previous == null || localDay(ts) !== localDay(previous))) current = formatDateLabel(ts, now, opts);
+    if (ts != null) previous = ts;
+    return current;
+  });
+}
