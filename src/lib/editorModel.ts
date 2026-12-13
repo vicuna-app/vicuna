@@ -68,6 +68,11 @@ export function fileBase(path: string): string {
 }
 
 /** Markdown files get a Preview toggle in the editor header. */
+/** Raster images the viewer shows (matches work_read_image's types). */
+export function isImagePath(path: string): boolean {
+  return /\.(png|jpe?g|webp|gif)$/i.test(fileBase(path));
+}
+
 export function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown)$/i.test(fileBase(path));
 }

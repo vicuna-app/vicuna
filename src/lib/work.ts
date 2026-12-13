@@ -67,6 +67,12 @@ export async function readWorkFile(root: string, path: string, maxBytes = 524288
   return await invokeCmd<WorkFileContent>("work_read_file", { root, path, maxBytes });
 }
 
+/** Read a workspace image (png/jpg/webp/gif, 10MB cap) as a data URL. */
+export async function readWorkImage(root: string, path: string): Promise<{ dataUrl: string; size: number }> {
+  const r = await invokeCmd<{ base64: string; mime: string; size: number }>("work_read_image", { root, path });
+  return { dataUrl: `data:${r.mime};base64,${r.base64}`, size: r.size };
+}
+
 /** Save a workspace file from the in-app editor (desktop or bridge). */
 export async function writeWorkFile(root: string, path: string, content: string): Promise<void> {
   await invokeCmd<string>("work_write_file", { root, path, content });
