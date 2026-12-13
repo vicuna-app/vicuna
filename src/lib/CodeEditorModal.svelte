@@ -394,9 +394,9 @@
         {/if}
       {/if}
       <div class="ed-font" role="group" aria-label="Font size">
-        <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} onclick={() => setFont(fontSize - 1)}>A−</button>
-        <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}</button>
-        <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} onclick={() => setFont(fontSize + 1)}>A+</button>
+        <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} aria-label="Smaller text" onclick={() => setFont(fontSize - 1)}>−</button>
+        <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}px</button>
+        <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} aria-label="Larger text" onclick={() => setFont(fontSize + 1)}>+</button>
       </div>
       <button class="ed-icon" data-testid="editor-fullscreen" aria-pressed={fullscreen} title={fullscreen ? "Exit full screen" : "Full screen"} aria-label={fullscreen ? "Exit full screen" : "Full screen"} onclick={toggleFullscreen}>
         {#if fullscreen}
@@ -484,7 +484,8 @@
   .ed-shell:has(.ed-card.full) { padding: 0; }
   .ed-font { display: inline-flex; align-items: center; border: 1px solid var(--border-2); border-radius: 8px; overflow: hidden; }
   .ed-fbtn, .ed-fval { appearance: none; background: transparent; border: 0; color: var(--text-dim); font: inherit; font-size: 12px; padding: 4px 8px; cursor: pointer; }
-  .ed-fval { min-width: 26px; border-left: 1px solid var(--border); border-right: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  .ed-fval { min-width: 38px; padding: 4px 2px; font-variant-numeric: tabular-nums; }
+  .ed-fbtn { font-size: 15px; line-height: 1; padding: 4px 9px; }
   .ed-fbtn:hover:not(:disabled), .ed-fval:hover { background: var(--hover); color: var(--text); }
   .ed-fbtn:disabled { opacity: 0.4; cursor: default; }
   .ed-icon { appearance: none; background: transparent; border: 1px solid var(--border-2); border-radius: 8px; color: var(--text-dim); width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
