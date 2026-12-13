@@ -15,6 +15,7 @@
     liveTitleText,
     liveMs,
     renaming,
+    pending = false,
     renameDraft = $bindable(),
     telegramSnap,
     bridgePlugins,
@@ -34,6 +35,7 @@
     liveTitleText: string | undefined;
     liveMs: number | null;
     renaming: boolean;
+    pending?: boolean;
     renameDraft: string;
     telegramSnap: TelegramStatusSnapshot | undefined;
     bridgePlugins: InstalledPlugin[];
@@ -50,10 +52,12 @@
 </script>
 
 <button
-  class="chat-item {active ? 'active' : ''} {live ? 'streaming' : ''} {c.archived ? 'archived' : ''} {c.role === 'lead' ? 'lead-row' : ''}"
+  class="chat-item {active ? 'active' : ''} {live ? 'streaming' : ''} {c.archived ? 'archived' : ''} {c.role === 'lead' ? 'lead-row' : ''} {pending ? 'pending' : ''}"
   data-testid="chat-item"
   data-archived={c.archived ? "true" : null}
   data-streaming={live ? "true" : null}
+  data-pending={pending ? "true" : null}
+  aria-busy={pending || undefined}
   title={live ? liveTitleText : c.role === "lead" ? c.title : undefined}
   onclick={() => onSelect(c.id)}
   onpointerdown={() => onPrefetch(c)}
@@ -143,6 +147,8 @@
 </button>
 
 <style>
+  /* rename/pin/archive shown before the server confirmed it */
+  .chat-item.pending { opacity: 0.55; transition: opacity 0.15s; }
   input { -webkit-user-select: text; user-select: text; }
   .chat-item { display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; min-width: 0; border: none; background: transparent; padding: 7px 8px; border-radius: 8px; font-size: 14px; cursor: pointer; text-align: left; color: var(--text); user-select: none; -webkit-user-select: none; }
   .chat-item:hover { background: var(--hover-3); }
