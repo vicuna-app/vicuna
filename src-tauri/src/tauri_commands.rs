@@ -222,8 +222,25 @@ pub(crate) async fn server_call(
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub(crate) async fn server_download_file(id: String, root: String, path: String) -> Result<String, String> {
-    servers::download_file(&id, &root, &path, &downloads_dir()?).await
+pub(crate) fn server_download_dest(name: String, is_dir: bool) -> Result<String, String> {
+    servers::download_dest(&name, is_dir, &downloads_dir()?)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn server_download_chunk(
+    id: String,
+    root: String,
+    path: String,
+    base: String,
+    rel: String,
+    offset: u64,
+) -> Result<serde_json::Value, String> {
+    servers::download_chunk(&id, &root, &path, &base, &rel, offset, &downloads_dir()?).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) fn server_download_abort(base: String, rel: String) -> Result<(), String> {
+    servers::download_abort(&base, &rel, &downloads_dir()?)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

@@ -321,68 +321,145 @@ pub async fn base_url(id: &str) -> Result<String, String> {
 /// Copy a file from a server's workspace into `dest_dir` (~/Downloads) in
 /// 4MB base64 chunks over `/invoke work_read_chunk`. A clashing name gets
 /// ` (N)` appended; a failed transfer removes the partial file.
-pub async fn download_file(id: &str, root: &str, path: &str, dest_dir: &std::path::Path) -> Result<String, String> {
-    use base64::Engine as _;
-    use std::io::Write as _;
-    const CHUNK: u64 = 4 * 1024 * 1024;
-    let name = std::path::Path::new(path.trim())
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .ok_or("invalid file name")?
-        .to_string();
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("download failed: {e}"))?;
+fn unique_dest(dest_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
-        _ => (name.clone(), String::new()),
+        _ => (name.to_string(), String::new()),
     };
-    let mut dest = dest_dir.join(&name);
+    let mut dest = dest_dir.join(name);
     let mut n = 1;
     while dest.exists() {
         dest = dest_dir.join(format!("{stem} ({n}){ext}"));
         n += 1;
     }
-    let mut file = std::fs::File::create(&dest).map_err(|e| format!("download failed: {e}"))?;
-    let result: Result<(), String> = async {
-        let mut offset = 0u64;
-        loop {
-            let body = serde_json::json!({
-                "cmd": "work_read_chunk",
-                "args": {"root": root, "path": path, "offset": offset, "length": CHUNK},
-            });
-            let v = call(id, "/invoke", Some(body), Some(120_000)).await.map_err(|e| {
-                if e.contains("unknown bridge command") {
-                    "The server's Vicuna is too old to download files; update it.".to_string()
-                } else {
-                    e
-                }
-            })?;
-            if v.get("ok").and_then(Value::as_bool) == Some(false) {
-                let msg = v.get("error").and_then(Value::as_str).unwrap_or("download failed");
-                if msg.contains("unknown bridge command") {
-                    return Err("The server's Vicuna is too old to download files; update it.".into());
-                }
-                return Err(msg.to_string());
-            }
-            let data = v.get("data").unwrap_or(&v);
-            let size = data.get("size").and_then(Value::as_u64).ok_or("bad server response")?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data.get("data").and_then(Value::as_str).unwrap_or(""))
-                .map_err(|e| format!("bad server response: {e}"))?;
-            file.write_all(&bytes).map_err(|e| format!("download failed: {e}"))?;
-            offset += bytes.len() as u64;
-            if offset >= size || bytes.is_empty() {
-                return Ok(());
-            }
-        }
+    dest
+}
+
+fn clean_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\\') || n.contains('\0') {
+        return Err("invalid file name".into());
     }
-    .await;
-    drop(file);
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&dest);
-        return Err(e);
+    Ok(n.to_string())
+}
+
+/// Pick a fresh (non-clobbering) top-level download target inside `dest_dir`
+/// and, for folders, create it. Returns the absolute path.
+pub fn download_dest(name: &str, is_dir: bool, dest_dir: &std::path::Path) -> Result<String, String> {
+    let name = clean_name(name)?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("download failed: {e}"))?;
+    let dest = unique_dest(dest_dir, &name);
+    if is_dir {
+        std::fs::create_dir_all(&dest).map_err(|e| format!("download failed: {e}"))?;
     }
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// Resolve `base` (a path from `download_dest`) + relative `rel` to a target
+/// that is guaranteed to stay inside `dest_dir`.
+fn download_target(dest_dir: &std::path::Path, base: &str, rel: &str) -> Result<std::path::PathBuf, String> {
+    let base = std::path::PathBuf::from(base);
+    let canon_dir = dest_dir.canonicalize().map_err(|e| format!("download failed: {e}"))?;
+    let parent = base.parent().ok_or("invalid download target")?;
+    let canon_parent = parent.canonicalize().map_err(|_| "invalid download target".to_string())?;
+    if canon_parent != canon_dir {
+        return Err("refusing download target outside Downloads".into());
+    }
+    let mut out = canon_parent.join(base.file_name().ok_or("invalid download target")?);
+    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        out.push(clean_name(part)?);
+    }
+    Ok(out)
+}
+
+/// Fetch one ≤4MB chunk of `path` (on server `id`) and write it at `offset`
+/// into `base`/`rel` under `dest_dir` (offset 0 truncates). Returns
+/// `{size, offset}` (offset = bytes written so far) so the window can show
+/// progress, stop between chunks, and loop until `offset >= size`.
+pub async fn download_chunk(
+    id: &str,
+    root: &str,
+    path: &str,
+    base: &str,
+    rel: &str,
+    offset: u64,
+    dest_dir: &std::path::Path,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    use std::io::{Seek as _, Write as _};
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    let target = download_target(dest_dir, base, rel)?;
+    let body = serde_json::json!({
+        "cmd": "work_read_chunk",
+        "args": {"root": root, "path": path, "offset": offset, "length": CHUNK},
+    });
+    let too_old = |e: &str| {
+        if e.contains("unknown bridge command") {
+            "The server's Vicuna is too old to download files; update it.".to_string()
+        } else {
+            e.to_string()
+        }
+    };
+    let v = call(id, "/invoke", Some(body), Some(120_000)).await.map_err(|e| too_old(&e))?;
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(too_old(v.get("error").and_then(Value::as_str).unwrap_or("download failed")));
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let size = data.get("size").and_then(Value::as_u64).ok_or("bad server response")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.get("data").and_then(Value::as_str).unwrap_or(""))
+        .map_err(|e| format!("bad server response: {e}"))?;
+    if let Some(p) = target.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("download failed: {e}"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(&target)
+        .map_err(|e| format!("download failed: {e}"))?;
+    file.seek(std::io::SeekFrom::Start(offset)).map_err(|e| format!("download failed: {e}"))?;
+    file.write_all(&bytes).map_err(|e| format!("download failed: {e}"))?;
+    let written = offset + bytes.len() as u64;
+    // an empty chunk before the end means the file shrank under us: stop
+    let size = if bytes.is_empty() { written } else { size };
+    Ok(serde_json::json!({"size": size, "offset": written}))
+}
+
+/// Remove a partial download (`base`/`rel`, or the whole `base` when `rel` is empty).
+pub fn download_abort(base: &str, rel: &str, dest_dir: &std::path::Path) -> Result<(), String> {
+    let target = download_target(dest_dir, base, rel)?;
+    if target.is_dir() {
+        std::fs::remove_dir_all(&target).map_err(|e| format!("cleanup failed: {e}"))
+    } else if target.exists() {
+        std::fs::remove_file(&target).map_err(|e| format!("cleanup failed: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn dest_is_unique_and_targets_stay_inside() {
+        let dir = std::env::temp_dir().join(format!("vicuna-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = download_dest("a.txt", false, &dir).unwrap();
+        std::fs::write(&a, "x").unwrap();
+        let b = download_dest("a.txt", false, &dir).unwrap();
+        assert!(b.ends_with("a (1).txt"));
+        let f = download_dest("folder", true, &dir).unwrap();
+        assert!(std::path::Path::new(&f).is_dir());
+        assert!(download_target(&dir, &f, "sub/x.rs").unwrap().ends_with("folder/sub/x.rs"));
+        assert!(download_target(&dir, &f, "../escape").is_err());
+        assert!(download_target(&dir, "/etc/passwd", "").is_err());
+        assert!(download_dest("..", false, &dir).is_err());
+        download_abort(&f, "", &dir).unwrap();
+        assert!(!std::path::Path::new(&f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(feature = "desktop")]
