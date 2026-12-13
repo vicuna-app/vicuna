@@ -167,7 +167,7 @@
   import { createMessagingBridgesState } from "$lib/messagingBridgesState.svelte";
   import { createTerminalsState } from "$lib/terminalsState.svelte";
   import { MESSAGE_PAGE, TAIL_FETCH, LOAD_EARLIER_PX, renderStart, earlierStart, windowRows, type TailPreview } from "$lib/messageWindow";
-  import { dateSeparators } from "$lib/dateSeparators";
+  import { dateSeparators, dayLabels } from "$lib/dateSeparators";
 
   let { sessionId = null }: { sessionId: string | null } = $props();
 
@@ -713,10 +713,15 @@
     const el = messagesEl;
     if (!el) return;
     const top = el.getBoundingClientRect().top + 8;
+    // the day of the topmost visible row; its separator may be outside the
+    // rendered window (a long day that started pages ago)
     let label: string | null = null;
-    for (const sep of el.querySelectorAll<HTMLElement>(".date-sep")) {
-      if (sep.getBoundingClientRect().top > top) break;
-      label = sep.textContent;
+    for (const row of el.querySelectorAll<HTMLElement>("[data-msg-index]")) {
+      if (row.getBoundingClientRect().bottom <= top) continue;
+      const i = Number(row.dataset.msgIndex);
+      const k = msgRows.findIndex((r) => r.i === i);
+      label = k >= 0 ? dateLabels.days[k] : null;
+      break;
     }
     floatingDate = label;
     floatingDateVisible = label != null;
@@ -968,14 +973,15 @@
    *  the page above already showed. */
   const dateLabels = $derived.by(() => {
     const chat = activeChat;
-    if (!chat || msgStart == null) return [] as (string | null)[];
+    if (!chat || msgStart == null) return { seps: [] as (string | null)[], days: [] as (string | null)[] };
     const preview = chat.partial ? activePreview : null;
     const at = (i: number): ChatMsg | undefined =>
       preview && i >= preview.offset
         ? (preview.messages[i - preview.offset] ?? chat.messages[i])
         : chat.messages[i];
     const previous = msgStart > 0 ? at(msgStart - 1) : null;
-    return dateSeparators(msgRows.map((row) => row.m), { previous });
+    const rows = msgRows.map((row) => row.m);
+    return { seps: dateSeparators(rows, { previous }), days: dayLabels(rows, { previous }) };
   });
   const msgFloor = $derived(activeChat?.partial ? (activePreview?.offset ?? 0) : 0);
   const busy = $derived(isSessionBusy(activeId) || activeLoading || (activeId != null && liveHintIds.includes(activeId)));
@@ -8649,8 +8655,8 @@
           {@const m = row.m}
           {@const i = row.i}
           {@const copyKey = `${activeId}:${i}`}
-          {#if dateLabels[k]}
-            <div class="date-sep" data-testid="date-separator">{dateLabels[k]}</div>
+          {#if dateLabels.seps[k]}
+            <div class="date-sep" data-testid="date-separator">{dateLabels.seps[k]}</div>
           {/if}
           {@const bgDone = m.role === "user" && editingIndex !== i ? parseBgDoneMessage(m.content) : null}
           {@const mcpWake = !bgDone && m.role === "user" && editingIndex !== i ? parseMcpWakeMessage(m.content) : null}
