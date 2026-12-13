@@ -237,6 +237,7 @@ fn page(server: &str, s: &Value, args: &Value) -> Value {
         let mut o = json!({"index": i, "role": m["role"], "content": cut, "chars": chars});
         if thinking { if let Some(t) = m.get("thinking").filter(|t| t.is_string()) { o["thinking"] = t.clone(); } }
         if let Some(model) = m.get("model").filter(|v| v.is_string()) { o["model"] = model.clone(); }
+        if let Some(ms) = m["createdAt"].as_i64() { o["time"] = json!(format!("{} UTC", crate::work_usage::format_local_time(ms / 1000, 0))); }
         let imgs = message_images_meta(m);
         if !imgs.is_empty() { o["images"] = json!(imgs); }
         o
