@@ -393,19 +393,19 @@
           >{previewOn ? "Edit" : "Preview"}</button>
         {/if}
       {/if}
-      {#if onopenexternal}
-        <div class="ed-font" role="group" aria-label="Font size">
-          <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} onclick={() => setFont(fontSize - 1)}>A−</button>
-          <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}</button>
-          <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} onclick={() => setFont(fontSize + 1)}>A+</button>
-        </div>
-        <button class="ed-icon" data-testid="editor-fullscreen" aria-pressed={fullscreen} title={fullscreen ? "Exit full screen" : "Full screen"} aria-label={fullscreen ? "Exit full screen" : "Full screen"} onclick={toggleFullscreen}>
-          {#if fullscreen}
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
-          {:else}
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-          {/if}
-        </button>
+      <div class="ed-font" role="group" aria-label="Font size">
+        <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} onclick={() => setFont(fontSize - 1)}>A−</button>
+        <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}</button>
+        <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} onclick={() => setFont(fontSize + 1)}>A+</button>
+      </div>
+      <button class="ed-icon" data-testid="editor-fullscreen" aria-pressed={fullscreen} title={fullscreen ? "Exit full screen" : "Full screen"} aria-label={fullscreen ? "Exit full screen" : "Full screen"} onclick={toggleFullscreen}>
+        {#if fullscreen}
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+        {:else}
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        {/if}
+      </button>
+    {#if onopenexternal}
         <button class="ed-btn ghost" data-testid="editor-open-external" onclick={() => onopenexternal?.(path)}>Open in default app</button>
       {/if}
       {#if !roReason && !loadError}
