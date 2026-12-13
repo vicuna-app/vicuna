@@ -580,7 +580,8 @@ async fn dispatch(
         }
         "work_list_dir" => {
             let path = arg_opt_str(args, "path");
-            Ok(serde_json::json!(crate::work_list_dir_logic(s("root")?, path).await?))
+            let limit = args.get("limit").and_then(serde_json::Value::as_u64).map(|n| n as usize);
+            Ok(serde_json::json!(crate::work_list_dir_logic(s("root")?, path, limit).await?))
         }
         "work_tree" => {
             let max = args.get("maxDepth").and_then(|v| v.as_u64()).map(|n| n as usize);

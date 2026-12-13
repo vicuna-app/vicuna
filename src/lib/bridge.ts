@@ -178,7 +178,9 @@ export const DESKTOP_CMDS = new Set([
   "server_remove",
   "server_rename",
   "server_call",
-  "server_download_file",
+  "server_download_dest",
+  "server_download_chunk",
+  "server_download_abort",
   "server_lb_proxy_url",
   "server_base_url",
   // Local Ollama process controls and legacy frontend-owned streams

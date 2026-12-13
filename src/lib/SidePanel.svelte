@@ -57,6 +57,7 @@
     browserStartSeconds,
     browserError,
     expNotice,
+    expNoticeAction,
     displayWorkspace,
     formatSize,
     panelFrame,
@@ -80,6 +81,11 @@
     expUpload,
     onExpDrop,
     onCancelExpUpload,
+    expDownload,
+    onCancelExpDownload,
+    expSelected,
+    onToggleExpSelect,
+    onClearExpSelect,
     onOpenInEditor,
     onRevealWorkPath
   }: {
@@ -115,6 +121,7 @@
     browserStartSeconds: number;
     browserError: string | null;
     expNotice: string | null;
+    expNoticeAction: { label: string; run: () => void } | null;
     displayWorkspace: (p: string) => string;
     formatSize: (n: number) => string;
     panelFrame: (el: HTMLIFrameElement, arg: { key: string; pluginId: string }) => { destroy: () => void };
@@ -138,6 +145,12 @@
     expUpload: { done: number; total: number; bytes: number; totalBytes: number; current: string; target: string; failed: number; cancel: boolean } | null;
     onExpDrop: (e: DragEvent, dir: string) => Promise<void>;
     onCancelExpUpload: () => void;
+    expDownload: { done: number; total: number; bytes: number; totalBytes: number; current: string; target: string; failed: number; cancel: boolean } | null;
+    onCancelExpDownload: () => void;
+    expSelected: { path: string; isDir: boolean }[];
+    /** null = multi-select off (only server windows can act on a selection) */
+    onToggleExpSelect: ((path: string, isDir: boolean) => void) | null;
+    onClearExpSelect: () => void;
     onOpenInEditor: (path: string) => Promise<void>;
     onRevealWorkPath: (path: string) => Promise<void>;
   } = $props();
@@ -424,13 +437,17 @@
               {:else if e.is_dir}
                 {@const collapsed = collapsedDirs.includes(e.path)}
                 <button
-                  class="exp-row exp-dir {dropDir === e.path ? 'drop-target' : ''}"
+                  class="exp-row exp-dir {dropDir === e.path ? 'drop-target' : ''} {expSelected.some((x) => x.path === e.path) ? 'selected' : ''}"
                   style="padding-left: {10 + e.depth * 14}px"
                   data-exp-path={e.path}
                   data-exp-dir="1"
                   data-testid="explorer-dir"
                   title={e.path}
-                  onclick={() => onToggleExplorerDir(e.path)}
+                  onclick={(ev) => {
+                    if ((ev.metaKey || ev.ctrlKey) && onToggleExpSelect) return onToggleExpSelect(e.path, true);
+                    onClearExpSelect();
+                    onToggleExplorerDir(e.path);
+                  }}
                   oncontextmenu={(ev) => onOpenExpCtx(ev, e.path, true)}
                 >
                   <span class="exp-chev">{collapsed ? "▸" : "▾"}</span>
@@ -439,12 +456,16 @@
                 </button>
               {:else}
                 <button
-                  class="exp-row exp-file"
+                  class="exp-row exp-file {expSelected.some((x) => x.path === e.path) ? 'selected' : ''}"
                   style="padding-left: {10 + e.depth * 14}px"
                   data-exp-path={e.path}
                   data-testid="explorer-file"
                   title={e.path}
-                  onclick={() => void onOpenInEditor(e.path)}
+                  onclick={(ev) => {
+                    if ((ev.metaKey || ev.ctrlKey) && onToggleExpSelect) return onToggleExpSelect(e.path, false);
+                    onClearExpSelect();
+                    void onOpenInEditor(e.path);
+                  }}
                   oncontextmenu={(ev) => onOpenExpCtx(ev, e.path, false)}
                 >
                   <svg class="exp-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
@@ -469,6 +490,19 @@
             <progress class="exp-upload-bar" max="100" value={fmtPct(expUpload)}></progress>
             <div class="exp-upload-cur" title={expUpload.current}>{expUpload.current}{expUpload.failed ? ` · ${expUpload.failed} failed` : ""} · {formatSize(expUpload.bytes)} / {formatSize(expUpload.totalBytes)}</div>
           </div>
+        {/if}
+        {#if expDownload}
+          <div class="exp-upload" data-testid="explorer-download-progress" role="status">
+            <div class="exp-upload-row">
+              <span class="exp-upload-label">{expDownload.cancel ? "Cancelling…" : expDownload.total ? `Downloading ${Math.min(expDownload.done + 1, expDownload.total)} of ${expDownload.total} · ${expDownload.target}` : `Preparing download · ${expDownload.target}`}</span>
+              <button class="mini-btn" data-testid="explorer-download-cancel" disabled={expDownload.cancel} onclick={onCancelExpDownload}>Cancel</button>
+            </div>
+            <progress class="exp-upload-bar" max="100" value={expDownload.total ? fmtPct(expDownload) : undefined}></progress>
+            <div class="exp-upload-cur" title={expDownload.current}>{expDownload.current}{expDownload.failed ? ` · ${expDownload.failed} failed` : ""}{expDownload.total ? ` · ${formatSize(expDownload.bytes)} / ${formatSize(expDownload.totalBytes)}` : ""}</div>
+          </div>
+        {/if}
+        {#if expSelected.length > 1}
+          <div class="exp-sel-bar" data-testid="explorer-selection">{expSelected.length} selected · right-click for actions <button class="mini-btn" onclick={onClearExpSelect}>Clear</button></div>
         {/if}
       {:else if t.kind === "plugin"}
         {@const pn = pluginPanels.find((x) => x.key === t.key)}
@@ -574,7 +608,7 @@
     </div>
   {/each}
   {#if expNotice}
-    <div class="explorer-toast" data-testid="explorer-notice" role="status">{expNotice}</div>
+    <div class="explorer-toast" data-testid="explorer-notice" role="status">{expNotice}{#if expNoticeAction}<br /><button class="toast-link" data-testid="explorer-notice-action" onclick={expNoticeAction.run}>{expNoticeAction.label}</button>{/if}</div>
   {/if}
 </aside>
 
@@ -637,6 +671,8 @@
   .exp-file .exp-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
   .exp-size { flex-shrink: 0; font-size: 11px; color: var(--faint); }
   .explorer-list.drop-root { background: color-mix(in srgb, var(--accent) 8%, transparent); outline: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -4px; border-radius: 10px; }
+  .exp-row.selected { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .exp-sel-bar { border-top: 1px solid var(--border); padding: 6px 12px; display: flex; align-items: center; gap: 8px; justify-content: space-between; font-size: 12px; color: var(--muted); background: var(--card); }
   .exp-row.drop-target { background: color-mix(in srgb, var(--accent) 18%, transparent); }
   .exp-drop-pill { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 21; background: var(--accent); color: var(--accent-fg, #fff); border-radius: 999px; padding: 5px 12px; font-size: 12px; pointer-events: none; white-space: nowrap; max-width: 90%; overflow: hidden; text-overflow: ellipsis; }
   .exp-upload { border-top: 1px solid var(--border); padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; background: var(--card); }
@@ -646,6 +682,7 @@
   .exp-upload-cur { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .exp-empty { padding: 18px 14px; font-size: 13px; color: var(--muted); text-align: center; }
   .explorer-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 20; background: var(--card); border: 1px solid var(--border-2); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.18); padding: 8px 12px; font-size: 12.5px; color: var(--text); pointer-events: none; text-align: center; animation: notice-in .14s ease-out; }
+  .toast-link { pointer-events: auto; margin-top: 4px; border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
   @keyframes notice-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
   @media (prefers-reduced-motion: reduce) { .explorer-toast { animation: none; } }
 </style>

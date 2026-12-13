@@ -264,6 +264,8 @@
   let compDragDepth = 0;
   /** right-click menu on an explorer row: {x, y, path, isDir} */
   let expCtx = $state<{ x: number; y: number; path: string; isDir: boolean } | null>(null);
+  /** Cmd/Ctrl+click multi-selection in the explorer (used by Download). */
+  let expSelected = $state<{ path: string; isDir: boolean }[]>([]);
   /** inline rename state: row path + draft (null when not renaming) */
   let expRenaming = $state<string | null>(null);
   let expRenameDraft = $state("");
@@ -274,11 +276,15 @@
   let expNotice = $state<string | null>(null);
   let expNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function flashExpNotice(msg: string, ttl = 4500) {
+  /** optional text link shown in the explorer notice (e.g. "Open in Finder") */
+  let expNoticeAction = $state<{ label: string; run: () => void } | null>(null);
+  function flashExpNotice(msg: string, ttl = 4500, action: { label: string; run: () => void } | null = null) {
     expNotice = msg;
+    expNoticeAction = action;
     if (expNoticeTimer) clearTimeout(expNoticeTimer);
     expNoticeTimer = setTimeout(() => {
       expNotice = null;
+      expNoticeAction = null;
       expNoticeTimer = null;
     }, ttl);
   }
@@ -5213,6 +5219,7 @@
     e.preventDefault();
     e.stopPropagation();
     expConfirmDelete = null;
+    if (!expSelected.some((x) => x.path === path)) expSelected = [];
     expCtx = {
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - 240)),
       y: Math.max(8, Math.min(e.clientY, window.innerHeight - 260)),
@@ -5370,27 +5377,158 @@
     }
   }
 
-  /** Server window: copy the file from the server into this computer's ~/Downloads, then reveal it. */
-  async function expDownload() {
+  function toggleExpSelect(path: string, isDir: boolean) {
+    expSelected = expSelected.some((x) => x.path === path)
+      ? expSelected.filter((x) => x.path !== path)
+      : [...expSelected, { path, isDir }];
+  }
+
+  function clearExpSelect() {
+    if (expSelected.length) expSelected = [];
+  }
+
+  /** Items the context menu acts on: the selection when the clicked row is in it, else that row. */
+  function expTargets(): { path: string; isDir: boolean }[] {
     const p = expCtx;
+    if (!p?.path) return [];
+    if (expSelected.length > 1 && expSelected.some((x) => x.path === p.path)) return expSelected;
+    return [{ path: p.path, isDir: p.isDir }];
+  }
+
+  let expDownload = $state<{ done: number; total: number; bytes: number; totalBytes: number; current: string; target: string; failed: number; cancel: boolean } | null>(null);
+
+  /** Server window: copy files/folders from the server into this computer's
+   *  ~/Downloads chunk by chunk (progress + Cancel, like upload), then reveal. */
+  async function expDownloadItems() {
+    const items = expTargets();
     closeExpCtx();
-    if (!p || !activeServer || !isTauriRuntime()) return;
-    flashExpNotice(`Downloading ${p.path.split("/").pop()}…`);
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const dest = await invoke<string>("server_download_file", {
-        id: activeServer,
-        root: explorerRoot.trim(),
-        path: p.path,
-      });
-      flashExpNotice(`Saved to ${dest}`);
-      try {
-        const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-        await revealItemInDir(dest);
-      } catch {}
-    } catch (e: any) {
-      flashExpNotice(`Couldn't download: ${typeof e === "string" ? e : (e?.message ?? String(e))}`);
+    if (!items.length || !activeServer || !isTauriRuntime()) return;
+    if (expDownload) {
+      flashExpNotice("A download is already running — wait or cancel it first.");
+      return;
     }
+    const root = explorerRoot.trim();
+    const server = activeServer;
+    const { invoke } = await import("@tauri-apps/api/core");
+    const errText = (e: any) => (typeof e === "string" ? e : (e?.message ?? String(e)));
+    // servers on Windows report `a\b` paths
+    const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+    const norm = (p: string) => p.replace(/\\/g, "/");
+    // drop items already inside another selected folder
+    const top = items.filter((it) => !items.some((o) => o !== it && o.isDir && norm(it.path).startsWith(norm(o.path) + "/")));
+    const multi = top.length > 1;
+    const label = multi ? `${top.length} items` : baseName(top[0].path);
+    const dl = { done: 0, total: 0, bytes: 0, totalBytes: 0, current: "Listing files…", target: label, failed: 0, cancel: false };
+    expDownload = dl;
+    const files: { path: string; rel: string; size: number }[] = [];
+    const errors: string[] = [];
+    const MAX_FILES = 5000;
+    // set when a listing hit its cap (older servers stop at 500 per folder)
+    let truncated = false;
+    try {
+      const walk = async (dir: string, relBase: string) => {
+        if (files.length >= MAX_FILES) truncated = true;
+        if (files.length >= MAX_FILES || expDownload?.cancel) return;
+        const ents = await invokeOrBridge<{ name: string; path: string; is_dir: boolean; size?: number | null }[]>("work_list_dir", { root, path: dir, limit: MAX_FILES });
+        if (ents.length === 500 || ents.length >= MAX_FILES) truncated = true;
+        for (const en of ents) {
+          const rel = relBase ? `${relBase}/${en.name}` : en.name;
+          if (en.is_dir) await walk(en.path, rel);
+          else if (files.length < MAX_FILES) files.push({ path: en.path, rel, size: en.size ?? 0 });
+        }
+      };
+      for (const it of top) {
+        const name = baseName(it.path);
+        if (it.isDir) await walk(it.path, multi ? name : "");
+        else files.push({ path: it.path, rel: multi ? name : "", size: explorerEntries.find((x) => x.path === it.path)?.size ?? 0 });
+      }
+    } catch (e: any) {
+      expDownload = null;
+      flashExpNotice(`Couldn't download: ${errText(e)}`, 9000);
+      return;
+    }
+    if (expDownload.cancel) {
+      expDownload = null;
+      flashExpNotice("Download cancelled");
+      return;
+    }
+    if (!files.length) {
+      expDownload = null;
+      flashExpNotice(multi ? "Nothing to download: the selected folders are empty." : `Nothing to download: ${label} is empty.`);
+      return;
+    }
+    let base: string;
+    try {
+      const single = !multi && !top[0].isDir;
+      const name = multi ? `${explorerRootBase || "workspace"} files` : baseName(top[0].path);
+      base = await invoke<string>("server_download_dest", { name, isDir: !single });
+    } catch (e: any) {
+      expDownload = null;
+      flashExpNotice(`Couldn't download: ${errText(e)}`, 9000);
+      return;
+    }
+    expDownload.total = files.length;
+    expDownload.totalBytes = files.reduce((n, f) => n + f.size, 0);
+    for (const f of files) {
+      if (expDownload.cancel) break;
+      expDownload.current = f.rel || baseName(f.path);
+      const startBytes = expDownload.bytes;
+      let off = 0;
+      let size = f.size;
+      try {
+        do {
+          if (expDownload.cancel) break;
+          const r = await invoke<{ size: number; offset: number }>("server_download_chunk", {
+            id: server, root, path: f.path, base, rel: f.rel, offset: off,
+          });
+          if (r.size !== size) {
+            // first chunk tells us the real size (single files arrive without one)
+            expDownload.totalBytes += r.size - size;
+            size = r.size;
+          }
+          off = r.offset;
+          expDownload.bytes = startBytes + off;
+        } while (off < size);
+      } catch (e: any) {
+        expDownload.failed += 1;
+        errors.push(`${f.rel || baseName(f.path)}: ${errText(e)}`);
+        await invoke("server_download_abort", { base, rel: f.rel }).catch(() => {});
+      }
+      if (expDownload.cancel && off < size) {
+        await invoke("server_download_abort", { base, rel: f.rel }).catch(() => {});
+        break;
+      }
+      expDownload.done += 1;
+      expDownload.bytes = startBytes + size;
+    }
+    const fin = expDownload;
+    expDownload = null;
+    const ok = fin.done - fin.failed;
+    if (fin.cancel && ok === 0) await invoke("server_download_abort", { base, rel: "" }).catch(() => {});
+    const head = fin.cancel
+      ? `Download cancelled · ${ok} of ${fin.total} saved`
+      : fin.total === 1 && !multi && !top[0].isDir
+        ? `Saved to ${base}`
+        : `Downloaded ${ok} of ${fin.total} file${fin.total === 1 ? "" : "s"} to ${base}`;
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    const openLabel = /Mac/i.test(ua) ? "Open in Finder" : /Windows/i.test(ua) ? "Open in Explorer" : "Open folder";
+    const action = ok > 0
+      ? {
+          label: openLabel,
+          run: () => {
+            void import("@tauri-apps/plugin-opener")
+              .then(({ revealItemInDir }) => revealItemInDir(base))
+              .catch((e: any) => flashExpNotice(`Couldn't open: ${errText(e)}`));
+          },
+        }
+      : null;
+    if (ok > 0) clearExpSelect();
+    const warn = truncated && !fin.cancel ? " · some folders were too large and may be incomplete" : "";
+    flashExpNotice(errors.length ? `${head}${warn} · ${errors.length} failed (${errors[0]}${errors.length > 1 ? ", …" : ""})` : head + warn, action ? 10000 : errors.length ? 9000 : 4500, action);
+  }
+
+  function cancelExpDownload() {
+    if (expDownload) expDownload.cancel = true;
   }
 
   async function expReveal() {
@@ -9421,6 +9559,7 @@
       browserStartSeconds={browser.browserStartSeconds}
       browserError={browser.browserError}
       {expNotice}
+      {expNoticeAction}
       {displayWorkspace}
       {formatSize}
       {panelFrame}
@@ -9444,6 +9583,11 @@
       {expUpload}
       onExpDrop={onExpDrop}
       onCancelExpUpload={cancelExpUpload}
+      {expDownload}
+      onCancelExpDownload={cancelExpDownload}
+      {expSelected}
+      onToggleExpSelect={onServer ? toggleExpSelect : null}
+      onClearExpSelect={clearExpSelect}
       onOpenInEditor={openInEditor}
       onRevealWorkPath={revealWorkPath}
     />
@@ -9490,8 +9634,9 @@
     {#if !expCtx.isDir}
       <button class="ctx-item" data-testid="explorer-open-external" onclick={() => void expOpenExternal()}>Open in default app</button>
     {/if}
-    {#if onServer && !expCtx.isDir}
-      <button class="ctx-item" data-testid="explorer-download" onclick={() => void expDownload()}>Download</button>
+    {#if onServer}
+      {@const n = expTargets().length}
+      <button class="ctx-item" data-testid="explorer-download" disabled={!!expDownload} onclick={() => void expDownloadItems()}>{n > 1 ? `Download ${n} items` : "Download"}</button>
     {:else}
       <button class="ctx-item" data-testid="explorer-reveal" onclick={() => void expReveal()}>Reveal in Finder</button>
     {/if}
