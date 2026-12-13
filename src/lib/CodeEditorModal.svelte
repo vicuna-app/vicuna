@@ -13,9 +13,9 @@
   import { languages } from "@codemirror/language-data";
   import { tags as t } from "@lezer/highlight";
   import { vim, Vim } from "@replit/codemirror-vim";
-  import { readWorkFile, writeWorkFile } from "./work";
+  import { readWorkFile, readWorkImage, writeWorkFile } from "./work";
   import { renderMarkdown } from "./markdown";
-  import { escapeAction, fileBase, isDirty, isMarkdownPath, readOnlyReason, readVimPref, saveAction, writeVimPref, readFontPref, writeFontPref, clampEditorFont, EDITOR_FONT_MIN, EDITOR_FONT_MAX, EDITOR_FONT_DEFAULT } from "./editorModel";
+  import { escapeAction, fileBase, isDirty, isImagePath, isMarkdownPath, readOnlyReason, readVimPref, saveAction, writeVimPref, readFontPref, writeFontPref, clampEditorFont, EDITOR_FONT_MIN, EDITOR_FONT_MAX, EDITOR_FONT_DEFAULT } from "./editorModel";
 
   // Vim ex commands are global to the library; route them to whichever editor
   // instance issued them (cm.cm6 is that instance's EditorView).
@@ -53,6 +53,7 @@
   } = $props();
 
   let host: HTMLDivElement | undefined = $state();
+  let shell: HTMLDivElement | undefined = $state();
   let view: EditorView | null = null;
   const langConf = new Compartment();
   const vimConf = new Compartment();
@@ -132,6 +133,11 @@
 
   let loading = $state(true);
   let loadError = $state<string | null>(null);
+  // Images open in a viewer instead of the text editor.
+  const isImg = $derived(isImagePath(path));
+  let imgUrl = $state<string | null>(null);
+  let imgSize = $state(0);
+  let imgDims = $state<{ w: number; h: number } | null>(null);
   let roReason = $state<string | null>(null);
   let saved = ""; // disk text as of last load/save (dirty baseline)
   let dirty = $state(false);
@@ -220,6 +226,21 @@
   async function load() {
     loading = true;
     loadError = null;
+    if (isImg) {
+      try {
+        const r = await readWorkImage(root, path);
+        imgUrl = r.dataUrl;
+        imgSize = r.size;
+      } catch (e) {
+        loadError = `Couldn't open: ${errText(e)}`;
+      } finally {
+        loading = false;
+      }
+      // No CodeMirror to take focus (the text path focuses its view), and
+      // onKey lives on the shell — without this Esc never reaches it.
+      shell?.focus();
+      return;
+    }
     try {
       const f = await readWorkFile(root, path);
       saved = f.content;
@@ -260,6 +281,7 @@
     } catch (e) {
       const msg = errText(e);
       loadError = /binary/i.test(msg) ? "This looks like a binary file, so it can't be edited here." : `Couldn't open: ${msg}`;
+      shell?.focus(); // no editor view to focus; Esc is handled on the shell
     } finally {
       loading = false;
     }
@@ -363,7 +385,7 @@
   });
 </script>
 
-<div class="ed-shell" data-testid="code-editor" role="presentation" onkeydown={onKey}>
+<div class="ed-shell" data-testid="code-editor" role="presentation" tabindex="-1" bind:this={shell} onkeydown={onKey}>
   <button class="ed-backdrop" aria-label="Close editor" tabindex="-1" onclick={onBackdrop}></button>
   <div class="ed-card" class:full={fullscreen} style="--ed-fs: {fontSize}px" role="dialog" aria-modal="true" aria-label="Edit {path}">
     <div class="ed-head">
@@ -373,7 +395,7 @@
       </div>
       {#if roReason}<span class="ed-badge">Read-only</span>{/if}
       {#if savedFlash}<span class="ed-saved" data-testid="editor-saved">Saved</span>{/if}
-      {#if !loadError}
+      {#if !loadError && !isImg}
         <button
           class="ed-toggle"
           class:on={vimOn}
@@ -393,11 +415,13 @@
           >{previewOn ? "Edit" : "Preview"}</button>
         {/if}
       {/if}
-      <div class="ed-font" role="group" aria-label="Font size">
-        <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} aria-label="Smaller text" onclick={() => setFont(fontSize - 1)}>−</button>
-        <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}px</button>
-        <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} aria-label="Larger text" onclick={() => setFont(fontSize + 1)}>+</button>
-      </div>
+      {#if !isImg}
+        <div class="ed-font" role="group" aria-label="Font size">
+          <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} aria-label="Smaller text" onclick={() => setFont(fontSize - 1)}>−</button>
+          <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}px</button>
+          <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} aria-label="Larger text" onclick={() => setFont(fontSize + 1)}>+</button>
+        </div>
+      {/if}
       <button class="ed-icon" data-testid="editor-fullscreen" aria-pressed={fullscreen} title={fullscreen ? "Exit full screen" : "Full screen"} aria-label={fullscreen ? "Exit full screen" : "Full screen"} onclick={toggleFullscreen}>
         {#if fullscreen}
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
@@ -408,7 +432,7 @@
       {#if onopenexternal}
         <button class="ed-btn ghost" data-testid="editor-open-external" onclick={() => onopenexternal?.(path)}>Open in default app</button>
       {/if}
-      {#if !roReason && !loadError}
+      {#if !roReason && !loadError && !isImg}
         <button class="ed-btn" data-testid="editor-save" disabled={!dirty || saving} onclick={() => save()}>
           {saving ? "Saving…" : "Save"}
         </button>
@@ -442,7 +466,12 @@
           {#if onopenexternal}<button class="ed-btn" onclick={() => onopenexternal?.(path)}>Open in default app</button>{/if}
         </div>
       {/if}
-      <div class="ed-cm" bind:this={host} class:hidden={loading || !!loadError || previewOn}></div>
+      {#if isImg && imgUrl && !loadError}
+        <div class="ed-img" data-testid="editor-image">
+          <img src={imgUrl} alt={fileBase(path)} onload={(e) => { const i = e.currentTarget as HTMLImageElement; imgDims = { w: i.naturalWidth, h: i.naturalHeight }; }} />
+        </div>
+      {/if}
+      <div class="ed-cm" bind:this={host} class:hidden={loading || !!loadError || previewOn || isImg}></div>
       {#if previewOn && !loading && !loadError}
         <!-- renderMarkdown sanitizes with DOMPurify. The click is delegated to the
              copy <button>s inside, which are keyboard-accessible themselves. -->
@@ -450,7 +479,12 @@
         <div class="ed-preview" data-testid="editor-preview" tabindex="-1" onclick={onPreviewClick}>{@html previewHtml}</div>
       {/if}
     </div>
-    {#if !loading && !loadError}
+    {#if isImg && !loading && !loadError}
+      <div class="ed-foot">
+        {#if imgDims}<span>{imgDims.w} × {imgDims.h}</span>{/if}
+        <span>{imgSize >= 1048576 ? `${(imgSize / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(imgSize / 1024))} KB`}</span>
+      </div>
+    {:else if !loading && !loadError}
       <div class="ed-foot">
         <span>Ln {cursor.line}, Col {cursor.col}</span>
         <span>{langName}</span>
@@ -561,6 +595,8 @@
   .ed-preview :global(img) { max-width: 100%; }
   .ed-msg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); font-size: 13px; }
   .ed-msg p { margin: 0; }
+  .ed-img { position: absolute; inset: 0; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; background: repeating-conic-gradient(var(--hover) 0% 25%, transparent 0% 50%) 50% / 20px 20px; }
+  .ed-img img { max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto; }
   .ed-foot { display: flex; gap: 16px; padding: 5px 16px; font-size: 11.5px; color: var(--muted); border-top: 1px solid var(--border); }
   .ed-hint { margin-left: auto; }
   .ed-confirm-wrap { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, 0.25); }
