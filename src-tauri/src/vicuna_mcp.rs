@@ -876,7 +876,7 @@ fn read_session_schema() -> Value {
     json!({
         "name": READ_SESSION_TOOL,
         "title": "Read Vicuna session history (paginated)",
-        "description": "Read messages from a Vicuna session stored in vicuna.db. Useful when the workspace or harness/engine changed mid-conversation, when earlier messages were truncated from the prompt, or when inspecting another session. Paginated with `offset` and `limit` (or `tail: true` for the latest page; with `tail`, long messages keep their END, which is cheap even for 150 KB replies). Each message reports its full `chars`. `plain: true` returns readable text without tool-card HTML. Messages with pasted images carry `images: [{index, mime, bytes}]` and the session lists staged files as `uploads: [{name, bytes}]`; read one with `read_attachment`.",
+        "description": "Read messages from a Vicuna session stored in vicuna.db. Useful when the workspace or harness/engine changed mid-conversation, when earlier messages were truncated from the prompt, or when inspecting another session. Paginated with `offset` and `limit` (or `tail: true` for the latest page; with `tail`, long messages keep their END, which is cheap even for 150 KB replies). Each message reports its full `chars` and, when known, its `time` (local `YYYY-MM-DD HH:MM:SS` when it was sent; use it to find what was discussed on a given day, e.g. narrow with `list_sessions` `since` first). `plain: true` returns readable text without tool-card HTML. Messages with pasted images carry `images: [{index, mime, bytes}]` and the session lists staged files as `uploads: [{name, bytes}]`; read one with `read_attachment`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1609,8 +1609,14 @@ async fn read_session_page(
         (false, true) => "substr(content, -$4)",
         (false, false) => "substr(content, 1, $4)",
     };
+    // Older databases may predate `messages.created_at`.
+    let has_time: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'created_at'")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+    let time_sql = if has_time { "datetime(created_at / 1000, 'unixepoch', 'localtime')" } else { "NULL" };
     let rows = sqlx::query(&format!(
-        "SELECT idx, role, {content_sql} AS content, length(content) AS chars, thinking, model, context_cleared, images FROM messages WHERE chat_id = $1{filter} ORDER BY idx ASC LIMIT $2 OFFSET $3",
+        "SELECT idx, role, {content_sql} AS content, length(content) AS chars, thinking, model, context_cleared, images, {time_sql} AS time FROM messages WHERE chat_id = $1{filter} ORDER BY idx ASC LIMIT $2 OFFSET $3",
     ))
     .bind(session_id)
     .bind(limit)
@@ -1644,6 +1650,9 @@ async fn read_session_page(
             "content": content,
             "truncated": truncated,
         });
+        if let Some(t) = r.try_get::<Option<String>, _>("time").ok().flatten() {
+            msg["time"] = json!(t);
+        }
         if r.try_get::<Option<i64>, _>("context_cleared").ok().flatten() == Some(1) {
             msg["contextCleared"] = json!(true);
         }
