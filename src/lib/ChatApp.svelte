@@ -2854,11 +2854,9 @@
     renamingId = null;
     if (!text) return;
     const c = chats.find((x) => x.id === id);
-    if (!c) return;
-    if ((await serverAction("session_update", { id, title: text })) !== false) return;
-    c.title = text;
-    chats = [...chats];
-    save();
+    if (!c || c.title === text) return;
+    const prev = c.title;
+    await optimisticUpdate(id, { title: text }, (x) => (x.title = text), (x) => (x.title = prev));
   }
 
   function cancelRename() {
@@ -3134,20 +3132,49 @@
     const c = chats.find((x) => x.id === id);
     ctxMenu = null;
     if (!c) return;
-    if ((await serverAction("session_update", { id, archived: on })) !== false) return;
-    c.archived = on;
-    chats = [...chats];
-    save();
+    const prev = !!c.archived;
+    await optimisticUpdate(id, { archived: on }, (x) => (x.archived = on), (x) => (x.archived = prev));
   }
 
   async function togglePin(id: string) {
     const c = chats.find((x) => x.id === id);
     ctxMenu = null;
     if (!c) return;
-    if ((await serverAction("session_update", { id, pinned: !c.pinned })) !== false) return;
-    c.pinned = !c.pinned;
+    const prev = !!c.pinned;
+    await optimisticUpdate(id, { pinned: !prev }, (x) => (x.pinned = !prev), (x) => (x.pinned = prev));
+  }
+
+  /** Sessions with a sidebar edit (rename/pin/archive) the server hasn't
+   *  confirmed yet: their rows render semi-transparent. */
+  let pendingEditIds = $state<string[]>([]);
+
+  /** Show a session_update in the sidebar at once, then confirm it on the
+   *  server; a failed action puts the old value back (error shown by
+   *  serverAction). Without a recording server it is a plain local save. */
+  async function optimisticUpdate(id: string, args: Record<string, unknown>, apply: (c: Chat) => void, revert: (c: Chat) => void) {
+    const c = chats.find((x) => x.id === id);
+    if (!c) return;
+    apply(c);
     chats = [...chats];
-    save();
+    if (!serverPersist) {
+      save();
+      return;
+    }
+    pendingEditIds = [...pendingEditIds, id];
+    try {
+      const r = await serverAction("session_update", { id, ...args });
+      if (r === false) save();
+      else if (r === null) {
+        const cur = chats.find((x) => x.id === id);
+        if (cur) {
+          revert(cur);
+          chats = [...chats];
+        }
+      }
+    } finally {
+      const i = pendingEditIds.indexOf(id);
+      if (i >= 0) pendingEditIds = pendingEditIds.filter((_, j) => j !== i);
+    }
   }
 
   /** the lead may manage other sessions; making one the lead also pins it */
@@ -8334,6 +8361,7 @@
               liveTitleText={live ? liveTitle(c.id) : undefined}
               liveMs={live ? liveElapsedMs(c.id) : null}
               renaming={renamingId === c.id}
+              pending={pendingEditIds.includes(c.id)}
               bind:renameDraft
               telegramSnap={bridges.telegramStatuses[c.id]}
               bridgePlugins={bridges.bridgePlugins}
