@@ -15,7 +15,7 @@
   import { vim, Vim } from "@replit/codemirror-vim";
   import { readWorkFile, writeWorkFile } from "./work";
   import { renderMarkdown } from "./markdown";
-  import { escapeAction, fileBase, isDirty, isMarkdownPath, readOnlyReason, readVimPref, saveAction, writeVimPref } from "./editorModel";
+  import { escapeAction, fileBase, isDirty, isMarkdownPath, readOnlyReason, readVimPref, saveAction, writeVimPref, readFontPref, writeFontPref, clampEditorFont, EDITOR_FONT_MIN, EDITOR_FONT_MAX, EDITOR_FONT_DEFAULT } from "./editorModel";
 
   // Vim ex commands are global to the library; route them to whichever editor
   // instance issued them (cm.cm6 is that instance's EditorView).
@@ -64,6 +64,18 @@
     writeVimPref(vimStore, vimOn);
     view?.dispatch({ effects: vimConf.reconfigure(vimOn ? vim({ status: true }) : []) });
     view?.focus();
+  }
+
+  let fontSize = $state(readFontPref(vimStore));
+  function setFont(n: number) {
+    fontSize = clampEditorFont(n);
+    writeFontPref(vimStore, fontSize);
+    view?.requestMeasure();
+  }
+  let fullscreen = $state(false);
+  function toggleFullscreen() {
+    fullscreen = !fullscreen;
+    tick().then(() => view?.requestMeasure());
   }
 
   // Markdown preview: the editor stays mounted (hidden) so cursor/undo survive;
@@ -152,7 +164,7 @@
   ]);
 
   const theme = EditorView.theme({
-    "&": { height: "100%", backgroundColor: "var(--bg)", color: "var(--text)", fontSize: "13px" },
+    "&": { height: "100%", backgroundColor: "var(--bg)", color: "var(--text)", fontSize: "var(--ed-fs, 13px)" },
     ".cm-scroller": { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', lineHeight: "1.55" },
     ".cm-content": { caretColor: "var(--accent)" },
     ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)" },
@@ -353,7 +365,7 @@
 
 <div class="ed-shell" data-testid="code-editor" role="presentation" onkeydown={onKey}>
   <button class="ed-backdrop" aria-label="Close editor" tabindex="-1" onclick={onBackdrop}></button>
-  <div class="ed-card" role="dialog" aria-modal="true" aria-label="Edit {path}">
+  <div class="ed-card" class:full={fullscreen} style="--ed-fs: {fontSize}px" role="dialog" aria-modal="true" aria-label="Edit {path}">
     <div class="ed-head">
       <div class="ed-title" title={path}>
         <span class="ed-name">{fileBase(path)}</span>
@@ -382,6 +394,18 @@
         {/if}
       {/if}
       {#if onopenexternal}
+        <div class="ed-font" role="group" aria-label="Font size">
+          <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} onclick={() => setFont(fontSize - 1)}>A−</button>
+          <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}</button>
+          <button class="ed-fbtn" data-testid="editor-font-inc" title="Larger text" disabled={fontSize >= EDITOR_FONT_MAX} onclick={() => setFont(fontSize + 1)}>A+</button>
+        </div>
+        <button class="ed-icon" data-testid="editor-fullscreen" aria-pressed={fullscreen} title={fullscreen ? "Exit full screen" : "Full screen"} aria-label={fullscreen ? "Exit full screen" : "Full screen"} onclick={toggleFullscreen}>
+          {#if fullscreen}
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+          {:else}
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+          {/if}
+        </button>
         <button class="ed-btn ghost" data-testid="editor-open-external" onclick={() => onopenexternal?.(path)}>Open in default app</button>
       {/if}
       {#if !roReason && !loadError}
@@ -456,6 +480,15 @@
     background: var(--bg); color: var(--text); border: 1px solid var(--border-2); border-radius: 14px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28); overflow: hidden;
   }
+  .ed-card.full { width: 100vw; height: 100vh; border-radius: 0; border: 0; }
+  .ed-shell:has(.ed-card.full) { padding: 0; }
+  .ed-font { display: inline-flex; align-items: center; border: 1px solid var(--border-2); border-radius: 8px; overflow: hidden; }
+  .ed-fbtn, .ed-fval { appearance: none; background: transparent; border: 0; color: var(--text-dim); font: inherit; font-size: 12px; padding: 4px 8px; cursor: pointer; }
+  .ed-fval { min-width: 26px; border-left: 1px solid var(--border); border-right: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  .ed-fbtn:hover:not(:disabled), .ed-fval:hover { background: var(--hover); color: var(--text); }
+  .ed-fbtn:disabled { opacity: 0.4; cursor: default; }
+  .ed-icon { appearance: none; background: transparent; border: 1px solid var(--border-2); border-radius: 8px; color: var(--text-dim); width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+  .ed-icon:hover, .ed-icon[aria-pressed="true"] { background: var(--hover); color: var(--text); }
   @media (max-width: 700px) { .ed-card { width: 100%; height: 100%; } }
   .ed-head { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--border); }
   .ed-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
@@ -498,13 +531,13 @@
   .ed-body { position: relative; flex: 1; min-height: 0; }
   .ed-cm { position: absolute; inset: 0; -webkit-user-select: text; user-select: text; }
   .ed-cm.hidden { visibility: hidden; }
-  .ed-preview { position: absolute; inset: 0; overflow: auto; padding: 20px 28px; font-size: 14px; line-height: 1.6; -webkit-user-select: text; user-select: text; }
+  .ed-preview { position: absolute; inset: 0; overflow: auto; padding: 20px 28px; font-size: calc(var(--ed-fs, 13px) + 1px); line-height: 1.6; -webkit-user-select: text; user-select: text; }
   .ed-preview :global(h1), .ed-preview :global(h2), .ed-preview :global(h3) { margin: 1.1em 0 0.5em; line-height: 1.3; }
   .ed-preview :global(h1:first-child), .ed-preview :global(h2:first-child), .ed-preview :global(h3:first-child) { margin-top: 0; }
   .ed-preview :global(p) { margin: 0 0 12px; }
   .ed-preview :global(ul), .ed-preview :global(ol) { margin: 0 0 12px; padding-left: 24px; }
   .ed-preview :global(a) { color: var(--link); }
-  .ed-preview :global(code) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; background: var(--code-inline); border-radius: 6px; padding: 1px 5px; }
+  .ed-preview :global(code) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.93em; background: var(--code-inline); border-radius: 6px; padding: 1px 5px; }
   .ed-preview :global(pre) { background: var(--item-bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; }
   .ed-preview :global(pre code) { background: transparent; padding: 0; }
   .ed-preview :global(.codeblock) { position: relative; margin-bottom: 12px; }
@@ -516,14 +549,14 @@
   .ed-preview :global(.table-wrap) { width: fit-content; max-width: 100%; box-sizing: border-box; overflow-x: auto; margin: 0 0 12px 0; border: 1px solid var(--border-2); border-radius: 10px; background: var(--bg); }
   .ed-preview :global(.table-wrap:last-child) { margin-bottom: 0; }
   .ed-preview :global(table) { border-collapse: separate; border-spacing: 0; margin: 0; word-break: normal; overflow-wrap: normal; }
-  .ed-preview :global(th), .ed-preview :global(td) { border: none; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 8px 12px; font-size: 13.5px; line-height: 1.55; vertical-align: top; }
+  .ed-preview :global(th), .ed-preview :global(td) { border: none; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 8px 12px; font-size: 0.96em; line-height: 1.55; vertical-align: top; }
   .ed-preview :global(th) { background: var(--code-bg); font-weight: 600; color: var(--text); border-bottom-color: var(--border-2); vertical-align: bottom; }
   .ed-preview :global(th:not([align])) { text-align: left; }
   .ed-preview :global(th:last-child), .ed-preview :global(td:last-child) { border-right: none; }
   .ed-preview :global(tbody tr:last-child td) { border-bottom: none; }
   .ed-preview :global(table > thead:last-child tr:last-child th) { border-bottom: none; }
   .ed-preview :global(tbody tr:hover) { background: color-mix(in srgb, var(--hover-3) 55%, transparent); }
-  .ed-preview :global(th code), .ed-preview :global(td code) { font-size: 12.5px; padding: 1px 4px; }
+  .ed-preview :global(th code), .ed-preview :global(td code) { font-size: 0.93em; padding: 1px 4px; }
   .ed-preview :global(img) { max-width: 100%; }
   .ed-msg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); font-size: 13px; }
   .ed-msg p { margin: 0; }

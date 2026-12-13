@@ -77,3 +77,15 @@ test("isMarkdownPath matches .md/.markdown only", () => {
   assert.equal(isMarkdownPath("notes.md.bak"), false);
   assert.equal(isMarkdownPath("md"), false);
 });
+
+test("font size pref clamps and round-trips", async () => {
+  const m = await import("../src/lib/editorModel.ts");
+  const mem = new Map<string, string>();
+  const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
+  assert.equal(m.readFontPref(store), m.EDITOR_FONT_DEFAULT);
+  m.writeFontPref(store, 99);
+  assert.equal(m.readFontPref(store), m.EDITOR_FONT_MAX);
+  mem.set("vicuna-editor-font-size", "junk");
+  assert.equal(m.readFontPref(store), m.EDITOR_FONT_DEFAULT);
+  assert.equal(m.clampEditorFont(2), m.EDITOR_FONT_MIN);
+});
