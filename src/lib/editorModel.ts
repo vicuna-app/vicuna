@@ -76,3 +76,22 @@ export function isImagePath(path: string): boolean {
 export function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown)$/i.test(fileBase(path));
 }
+
+/** Editor/preview font size (px), remembered like the Vim toggle. */
+export const EDITOR_FONT_MIN = 10;
+export const EDITOR_FONT_MAX = 28;
+export const EDITOR_FONT_DEFAULT = 13;
+const FONT_KEY = "vicuna-editor-font-size";
+export function clampEditorFont(n: number): number {
+  if (!Number.isFinite(n)) return EDITOR_FONT_DEFAULT;
+  return Math.min(EDITOR_FONT_MAX, Math.max(EDITOR_FONT_MIN, Math.round(n)));
+}
+export function readFontPref(store: KV | null | undefined): number {
+  try {
+    const v = store?.getItem(FONT_KEY);
+    return v == null ? EDITOR_FONT_DEFAULT : clampEditorFont(Number(v));
+  } catch { return EDITOR_FONT_DEFAULT; }
+}
+export function writeFontPref(store: KV | null | undefined, n: number): void {
+  try { store?.setItem(FONT_KEY, String(clampEditorFont(n))); } catch { /* ignore */ }
+}

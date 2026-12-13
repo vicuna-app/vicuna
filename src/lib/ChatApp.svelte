@@ -87,6 +87,7 @@
   import SidebarSessionItem from "$lib/SidebarSessionItem.svelte";
   import SessionContextMenu from "$lib/SessionContextMenu.svelte";
   import WorkHeader from "$lib/WorkHeader.svelte";
+  import ThreadSearch from "$lib/ThreadSearch.svelte";
   import EmptyStarter from "$lib/EmptyStarter.svelte";
   import SettingsModal from "$lib/SettingsModal.svelte";
   import SidePanel, { type SideTab } from "$lib/SidePanel.svelte";
@@ -739,6 +740,42 @@
     loadingEarlier = false;
     if (el.scrollHeight <= el.clientHeight) void maybeLoadEarlier();
   }
+  // Telegram-style search in the open session (header icon, Ctrl/Cmd+F)
+  let threadSearchOpen = $state(false);
+  let threadSearchRef = $state<{ focus: () => void } | null>(null);
+  function openThreadSearch() {
+    if (!activeChat) return;
+    if (activeChat.partial) void ensureChatFull(activeChat);
+    if (threadSearchOpen) threadSearchRef?.focus();
+    threadSearchOpen = true;
+  }
+  $effect(() => { activeId; threadSearchOpen = false; });
+  /** scroll message `index` into view (paging earlier rows in when it is
+   *  above the rendered window) and flash it */
+  async function jumpToMessage(index: number) {
+    const id = activeId;
+    if (id == null) return;
+    if (msgStart != null && index < msgStart) {
+      windowStartFor = { id, start: Math.max(msgFloor, index - 2) };
+      await tick();
+    }
+    if (activeId !== id) return;
+    const row = messagesEl?.querySelector<HTMLElement>(`[data-msg-index="${index}"]`);
+    if (!row) return;
+    isPinned = false;
+    // instant, then once more after paging settles: a smooth scroll near the
+    // top gets cut short when maybeLoadEarlier prepends a page under it
+    row.scrollIntoView({ block: "center" });
+    await tick();
+    await new Promise((r) => requestAnimationFrame(r));
+    if (activeId !== id || !row.isConnected) return;
+    row.scrollIntoView({ block: "center" });
+    row.classList.remove("search-flash");
+    void row.offsetWidth;
+    row.classList.add("search-flash");
+    setTimeout(() => row.classList.remove("search-flash"), 1600);
+  }
+
   $effect(() => {
     msgRows.length;
     if (!activeLoading || activePreview) void tick().then(() => { if (messagesEl && messagesEl.scrollHeight <= messagesEl.clientHeight) void maybeLoadEarlier(); });
@@ -2854,11 +2891,9 @@
     renamingId = null;
     if (!text) return;
     const c = chats.find((x) => x.id === id);
-    if (!c) return;
-    if ((await serverAction("session_update", { id, title: text })) !== false) return;
-    c.title = text;
-    chats = [...chats];
-    save();
+    if (!c || c.title === text) return;
+    const prev = c.title;
+    await optimisticUpdate(id, { title: text }, (x) => (x.title = text), (x) => (x.title = prev));
   }
 
   function cancelRename() {
@@ -3134,20 +3169,49 @@
     const c = chats.find((x) => x.id === id);
     ctxMenu = null;
     if (!c) return;
-    if ((await serverAction("session_update", { id, archived: on })) !== false) return;
-    c.archived = on;
-    chats = [...chats];
-    save();
+    const prev = !!c.archived;
+    await optimisticUpdate(id, { archived: on }, (x) => (x.archived = on), (x) => (x.archived = prev));
   }
 
   async function togglePin(id: string) {
     const c = chats.find((x) => x.id === id);
     ctxMenu = null;
     if (!c) return;
-    if ((await serverAction("session_update", { id, pinned: !c.pinned })) !== false) return;
-    c.pinned = !c.pinned;
+    const prev = !!c.pinned;
+    await optimisticUpdate(id, { pinned: !prev }, (x) => (x.pinned = !prev), (x) => (x.pinned = prev));
+  }
+
+  /** Sessions with a sidebar edit (rename/pin/archive) the server hasn't
+   *  confirmed yet: their rows render semi-transparent. */
+  let pendingEditIds = $state<string[]>([]);
+
+  /** Show a session_update in the sidebar at once, then confirm it on the
+   *  server; a failed action puts the old value back (error shown by
+   *  serverAction). Without a recording server it is a plain local save. */
+  async function optimisticUpdate(id: string, args: Record<string, unknown>, apply: (c: Chat) => void, revert: (c: Chat) => void) {
+    const c = chats.find((x) => x.id === id);
+    if (!c) return;
+    apply(c);
     chats = [...chats];
-    save();
+    if (!serverPersist) {
+      save();
+      return;
+    }
+    pendingEditIds = [...pendingEditIds, id];
+    try {
+      const r = await serverAction("session_update", { id, ...args });
+      if (r === false) save();
+      else if (r === null) {
+        const cur = chats.find((x) => x.id === id);
+        if (cur) {
+          revert(cur);
+          chats = [...chats];
+        }
+      }
+    } finally {
+      const i = pendingEditIds.indexOf(id);
+      if (i >= 0) pendingEditIds = pendingEditIds.filter((_, j) => j !== i);
+    }
   }
 
   /** the lead may manage other sessions; making one the lead also pins it */
@@ -3432,6 +3496,11 @@
         if (settingsOpen || pluginsOpen || pendingDeleteId || pendingMsgDelete != null || pendingSaveConfirm || lightboxSrc || modelOpen) return;
         e.preventDefault();
         palette.openGoto();
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        if (!activeChat || !activeMsgCount || settingsOpen || pluginsOpen || pendingDeleteId || pendingMsgDelete != null || pendingSaveConfirm || lightboxSrc || modelOpen || palette.gotoOpen) return;
+        e.preventDefault();
+        openThreadSearch();
       }
     };
     window.addEventListener("keydown", h);
@@ -8334,6 +8403,7 @@
               liveTitleText={live ? liveTitle(c.id) : undefined}
               liveMs={live ? liveElapsedMs(c.id) : null}
               renaming={renamingId === c.id}
+              pending={pendingEditIds.includes(c.id)}
               bind:renameDraft
               telegramSnap={bridges.telegramStatuses[c.id]}
               bridgePlugins={bridges.bridgePlugins}
@@ -8523,7 +8593,11 @@
         onRefreshUsage={(engine) => void usage.fetchUsageEngine(engine, { force: true })}
         {workCtx}
         {workSpent}
+        onOpenSearch={openThreadSearch}
       />
+    {/if}
+    {#if threadSearchOpen && activeChat}
+      <ThreadSearch bind:this={threadSearchRef} messages={activeChat.messages} onJump={(i) => void jumpToMessage(i)} onClose={() => (threadSearchOpen = false)} />
     {/if}
 
     {#if !activeChat || activeMsgCount === 0}
@@ -10102,6 +10176,12 @@
   .srv-icon-btn .srv-dot { position: absolute; top: 3px; right: 9px; }
   .messages { flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; min-width: 0; padding: 40px 24px 12px 24px; display: flex; flex-direction: column; gap: 14px; max-width: 860px; width: 100%; margin: 0 auto; box-sizing: border-box; }
   .row { display: flex; }
+  :global(.row.search-flash) { animation: search-flash 1.4s ease-out; border-radius: 12px; }
+  @keyframes search-flash {
+    0%, 35% { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+    100% { background: transparent; }
+  }
+  @media (prefers-reduced-motion: reduce) { :global(.row.search-flash) { animation-duration: 1s; animation-timing-function: steps(1, end); } }
   .user-row { justify-content: flex-end; }
   .asst-row { justify-content: flex-start; }
   .bubble { max-width: 100%; padding: 10px 14px; border-radius: 16px; font-size: var(--msg-font-size, 14.5px); line-height: 1.5; white-space: pre-wrap; word-break: break-word; }

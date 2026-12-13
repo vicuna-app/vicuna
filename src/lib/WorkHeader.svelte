@@ -31,7 +31,8 @@
     onOpenUsage,
     onRefreshUsage,
     workCtx,
-    workSpent
+    workSpent,
+    onOpenSearch
   }: {
     metersOnly: boolean;
     sessionId?: string | null;
@@ -54,6 +55,7 @@
     onRefreshUsage: (engine: string) => void;
     workCtx: { used: number; frac: number } | { used: number; frac: null; model: string | null } | null;
     workSpent: number;
+    onOpenSearch?: () => void;
   } = $props();
 
   const wsLabel = $derived(compactWorkspaceLabel(workspace));
@@ -176,6 +178,11 @@
     <span class="work-badge engine-badge" data-testid="work-engine-badge" data-engine={engineId(workEngineInfo)} title={workEngineInfo?.installed ? `${workEngineLabel} ${workEngineInfo.version ?? ""} — ${workEngineInfo.path ?? ""}` : (workEngineInfo?.missing ?? `${workEngineLabel} not found`)}>{#if workEngineInfo && !sessionEngineMissing}<EngineIcon id={engineId(workEngineInfo)} {workEngineList} />{/if}{sessionEngineMissing ? `no ${sessionEngineMissing}` : workEngineInfo ? (workEngineInfo.installed ? (workAccountLabel ? workEngineShort : engineId(workEngineInfo)) : `no ${engineId(workEngineInfo)}`) : "…"}</span>
   {/if}
   <span class="hdr-meters">
+  {#if onOpenSearch && !metersOnly}
+    <button class="hdr-search-btn" data-testid="thread-search-btn" aria-label="Search this session" title="Search this session (Ctrl/Cmd+F)" onclick={() => onOpenSearch?.()}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    </button>
+  {/if}
   {#if usageHoverEngine}
     {@const hov = usageStore[usageHoverEngine]}
     {@const hovLoading = !!usageFetching[usageHoverEngine]}
@@ -279,6 +286,9 @@
   .work-banner .work-badge { margin-left: 0; }
   .hdr-meters { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
   .ctx-wrap { position: relative; display: inline-flex; cursor: default; }
+  .hdr-search-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); cursor: pointer; }
+  .hdr-search-btn:hover { color: var(--fg); }
+  .hdr-search-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .usage-meter-btn { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; cursor: pointer; }
   .usage-meter-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 50%; }
   .usage-hover::before { content: ""; position: absolute; left: 0; right: 0; top: -10px; height: 10px; }
