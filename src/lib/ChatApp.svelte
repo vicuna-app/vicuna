@@ -83,7 +83,7 @@
   import GotoPaletteModal from "$lib/GotoPaletteModal.svelte";
   import ScheduleModals from "$lib/ScheduleModals.svelte";
   import McpPopup from "$lib/McpPopup.svelte";
-  import { getWorkspaceDefaults, hasWorkspace, saveSkillWorkspaceDefaults, type WorkspaceDefaults } from "$lib/workspaceDefaults";
+  import { getWorkspaceDefaults, hasWorkspace, savePermissionDefaults, savePermissionWorkspaceDefaults, saveSkillWorkspaceDefaults, type PermissionDefaults, type WorkspaceDefaults } from "$lib/workspaceDefaults";
   import ServerMenu from "$lib/ServerMenu.svelte";
   import SidebarSessionItem from "$lib/SidebarSessionItem.svelte";
   import SessionContextMenu from "$lib/SessionContextMenu.svelte";
@@ -3282,6 +3282,34 @@
     const r = await serverAction("session_update", { id, permissions: { [key]: value } });
     if (r === false) error = "Permissions could not be enforced because this session is not stored by the Vicuna server.";
     permissionBusy = false;
+  }
+
+  // the session's explicit choices (a lead's implicit messaging stays out of
+  // the defaults: sanitize on the server drops message:false anyway)
+  function permissionSnapshot(id: string): PermissionDefaults | null {
+    const c = chats.find((x) => x.id === id);
+    if (!c) return null;
+    const p = sessionPermissions(c);
+    return { read: p.read, message: c.permissions?.message ?? false, remote: p.remote, reportHops: p.reportHops };
+  }
+  async function setPermissionsAsDefault() {
+    const snap = permissionsFor ? permissionSnapshot(permissionsFor) : null;
+    if (snap) await savePermissionDefaults(snap);
+  }
+  async function setPermissionsAsWorkspaceDefault() {
+    const c = chats.find((x) => x.id === permissionsFor);
+    const snap = permissionsFor ? permissionSnapshot(permissionsFor) : null;
+    if (!c || !snap || !hasWorkspace(c.workspace)) return;
+    await savePermissionWorkspaceDefaults(c.workspace.trim(), snap);
+  }
+  // context menu → MCPs… / Skills…: those dialogs edit the open session
+  async function openForSession(id: string, open: () => void) {
+    ctxMenu = null;
+    if (id !== activeId) {
+      selectChat(id);
+      await tick();
+    }
+    open();
   }
 
   async function toggleLead(id: string) {
@@ -8536,6 +8564,8 @@
           {setArchived}
           {toggleLead}
           openPermissions={(id) => { permissionsFor = id; ctxMenu = null; }}
+          openMcp={(id) => void openForSession(id, mcp.openMcpPopup)}
+          openSkills={(id) => void openForSession(id, openSkillsModal)}
           openLeadPrompt={(id, prevTitle) => { leadPrompt = { id, prevTitle }; ctxMenu = null; }}
           openTelegram={(id) => { bridges.telegramFor = id; ctxMenu = null; }}
           openBridge={(pluginId, sessionId) => { bridges.bridgeModal = { pluginId, sessionId }; ctxMenu = null; }}
@@ -9254,6 +9284,19 @@
                 <span class="mcp-dot" data-testid="skills-dot">{skillsEnabledCount}</span>
               {/if}
             </button>
+            {#if serverPersist && activeChat && activeChat.mode === "work"}
+              {@const permId = activeChat.id}
+              <button
+                class="icon-btn mcp-btn"
+                data-testid="permissions-btn"
+                aria-label="Permissions"
+                title="Permissions"
+                aria-pressed={permissionsFor === permId}
+                onclick={() => (permissionsFor = permId)}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+              </button>
+            {/if}
             {@const rawWsPath = activeChat && activeMsgCount > 0 && activeChat.mode === "work" ? (activeChat.workspace ?? pendingWorkspace) : pendingWorkspace}
             {@const wsIsNone = isNoWorkspacePath(rawWsPath)}
             {@const wsPath = wsIsNone ? "" : displayWorkspace(rawWsPath)}
@@ -9821,7 +9864,7 @@
 {#if permissionsFor}
   {@const permChat = chats.find((c) => c.id === permissionsFor)}
   {#if permChat}
-    <PermissionsModal chat={permChat} busy={permissionBusy} onSet={setSessionPermission} onClose={() => (permissionsFor = null)} />
+    <PermissionsModal chat={permChat} busy={permissionBusy} onSet={setSessionPermission} onSetDefault={setPermissionsAsDefault} onSetWorkspaceDefault={setPermissionsAsWorkspaceDefault} onClose={() => (permissionsFor = null)} />
   {/if}
 {/if}
 {#if bridges.telegramFor}

@@ -13,4 +13,5 @@ test("No workspace / scratch / root never carry workspace defaults", () => {
 test("tooltip names the folder, or explains why it is disabled", () => {
   assert.match(workspaceDefaultTitle("skills", "/w/app"), /in \/w\/app only/);
   assert.match(workspaceDefaultTitle("MCP servers", null), /no workspace/);
+  assert.match(workspaceDefaultTitle("permission", "/w/app"), /permission switches/);
 });

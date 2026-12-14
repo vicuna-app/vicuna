@@ -16,12 +16,19 @@ pub struct WorkspaceEntry {
     pub mcp: Option<HashMap<String, bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<BTreeMap<String, bool>>,
+    /// Sparse cross-session permissions (only values that differ from the
+    /// built-in defaults: read on, message off, remote off, 5 report hops).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Config {
     #[serde(default)]
     workspaces: BTreeMap<String, WorkspaceEntry>,
+    /// Global permission defaults ("Set default" in the Permissions dialog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permissions: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -104,6 +111,69 @@ pub(crate) fn set_skills(workspace: &str, enabled: Option<BTreeMap<String, bool>
     update_in(&config_path()?, workspace, |e| e.skills = enabled)
 }
 
+/// Keep only valid permission keys whose value differs from the built-in
+/// default. `message` is never stored as `false`: a session made lead later
+/// must keep its implicit messaging right.
+pub(crate) fn sanitize_permissions(raw: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(b) = raw.get("read").and_then(serde_json::Value::as_bool).filter(|b| !b) {
+        out.insert("read".into(), b.into());
+    }
+    for k in ["message", "remote"] {
+        if let Some(b) = raw.get(k).and_then(serde_json::Value::as_bool).filter(|b| *b) {
+            out.insert(k.into(), b.into());
+        }
+    }
+    if let Some(n) = raw.get("reportHops").and_then(serde_json::Value::as_u64) {
+        let n = n.min(crate::vicuna_mcp::MAX_REPORT_HOPS as u64);
+        if n != crate::vicuna_mcp::DEFAULT_REPORT_HOPS as u64 {
+            out.insert("reportHops".into(), n.into());
+        }
+    }
+    out
+}
+
+pub(crate) fn global_permissions_in(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    read(path).permissions.unwrap_or_default()
+}
+
+pub(crate) fn global_permissions() -> serde_json::Map<String, serde_json::Value> {
+    config_path().map(|p| global_permissions_in(&p)).unwrap_or_default()
+}
+
+pub(crate) fn set_global_permissions_in(path: &Path, raw: &serde_json::Value) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let clean = sanitize_permissions(raw);
+    let _w = WRITE.lock().map_err(|e| e.to_string())?;
+    let mut cfg = read(path);
+    cfg.permissions = (!clean.is_empty()).then(|| clean.clone());
+    write(path, &cfg)?;
+    Ok(clean)
+}
+
+pub(crate) fn set_global_permissions(raw: &serde_json::Value) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    set_global_permissions_in(&config_path()?, raw)
+}
+
+pub(crate) fn set_permissions(workspace: &str, raw: Option<&serde_json::Value>) -> Result<WorkspaceEntry, String> {
+    update_in(&config_path()?, workspace, |e| e.permissions = raw.map(sanitize_permissions))
+}
+
+/// Permissions a new Work session starts with: global defaults overlaid
+/// with the workspace's saved values (sparse; empty = built-in behavior).
+pub(crate) fn permission_defaults_in(path: &Path, workspace: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = global_permissions_in(path);
+    if let Some(ws) = get_in(path, workspace).permissions {
+        // a workspace entry is a full snapshot: drop global keys it reset
+        map.retain(|k, _| !["read", "message", "remote", "reportHops"].contains(&k.as_str()));
+        map.extend(ws);
+    }
+    map
+}
+
+pub(crate) fn permission_defaults(workspace: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    config_path().map(|p| permission_defaults_in(&p, workspace)).unwrap_or_default()
+}
+
 /// Global MCP defaults overlaid with the workspace's saved switches.
 pub(crate) fn mcp_defaults(workspace: Option<&str>) -> crate::mcp::EnabledMap {
     let mut map = crate::mcp::defaults();
@@ -145,6 +215,14 @@ mod tests {
         assert_eq!(get_in(&path, Some("/w/b")), WorkspaceEntry::default());
         assert_eq!(get_in(&path, None), WorkspaceEntry::default());
         update_in(&path, "/w/a", |e| *e = WorkspaceEntry::default()).unwrap();
+        // permissions: sparse vs built-ins, workspace snapshot wins over global
+        let g = set_global_permissions_in(&path, &serde_json::json!({"read": true, "message": false, "remote": true, "reportHops": 5})).unwrap();
+        assert_eq!(serde_json::Value::Object(g), serde_json::json!({"remote": true}));
+        assert_eq!(serde_json::Value::Object(permission_defaults_in(&path, Some("/w/b"))), serde_json::json!({"remote": true}));
+        update_in(&path, "/w/b", |e| e.permissions = Some(sanitize_permissions(&serde_json::json!({"read": false, "remote": false, "reportHops": 99})))).unwrap();
+        assert_eq!(serde_json::Value::Object(permission_defaults_in(&path, Some("/w/b/"))), serde_json::json!({"read": false, "reportHops": 50}));
+        set_global_permissions_in(&path, &serde_json::json!({})).unwrap();
+        update_in(&path, "/w/b", |e| e.permissions = None).unwrap();
         assert!(read(&path).workspaces.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,7 +5,10 @@
 export interface WorkspaceDefaults {
   mcp?: Record<string, boolean>;
   skills?: Record<string, boolean>;
+  permissions?: PermissionDefaults;
 }
+
+export interface PermissionDefaults { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number }
 
 // same rule as sidebar.ts isNoWorkspacePath (kept import-free for node tests)
 const SCRATCH = /\/vicuna\/scratch\/[A-Za-z0-9_-]{1,64}$/;
@@ -37,8 +40,18 @@ export async function saveSkillWorkspaceDefaults(workspace: string, skillsEnable
   return invokeOrBridge<WorkspaceDefaults>("skills_set_workspace_defaults", { workspace, skillsEnabled });
 }
 
+export async function savePermissionDefaults(permissions: PermissionDefaults): Promise<PermissionDefaults> {
+  const { invokeOrBridge } = await import("./bridge");
+  return invokeOrBridge<PermissionDefaults>("permissions_set_defaults", { permissions });
+}
+
+export async function savePermissionWorkspaceDefaults(workspace: string, permissions: PermissionDefaults): Promise<WorkspaceDefaults> {
+  const { invokeOrBridge } = await import("./bridge");
+  return invokeOrBridge<WorkspaceDefaults>("permissions_set_workspace_defaults", { workspace, permissions });
+}
+
 /** Tooltip for the "Set workspace default" button. */
-export function workspaceDefaultTitle(kind: "MCP servers" | "skills", workspace?: string | null): string {
+export function workspaceDefaultTitle(kind: "MCP servers" | "skills" | "permission", workspace?: string | null): string {
   if (!hasWorkspace(workspace)) return "This session has no workspace, so there is nothing to set a workspace default for.";
   return `Save these ${kind} switches as the default for new Work sessions in ${workspace} only. Other folders keep the global default.`;
 }

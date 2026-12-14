@@ -31,6 +31,8 @@
     setArchived,
     toggleLead,
     openPermissions,
+    openMcp,
+    openSkills,
     openLeadPrompt,
     openTelegram,
     openBridge,
@@ -60,6 +62,8 @@
     setArchived: (id: string, archived: boolean) => void;
     toggleLead: (id: string) => void;
     openPermissions: (id: string) => void;
+    openMcp: (id: string) => void;
+    openSkills: (id: string) => void;
     openLeadPrompt: (id: string, prevTitle: string | null) => void;
     openTelegram: (id: string) => void;
     openBridge: (pluginId: string, sessionId: string) => void;
@@ -95,6 +99,10 @@
   {#if (ctxChat?.mode ?? "chat") === "work"}
     {#if serverPersist}
       <button class="ctx-item" data-testid="permissions-item" onclick={() => openPermissions(menu.chatId)}>Permissions…</button>
+    {/if}
+    {#if ctxChat?.mode === "work"}
+      <button class="ctx-item" data-testid="mcps-item" onclick={() => openMcp(menu.chatId)}>MCPs…</button>
+      <button class="ctx-item" data-testid="skills-item" onclick={() => openSkills(menu.chatId)}>Skills…</button>
     {/if}
     {@const tgSnap = ctxChat ? telegramStatuses[ctxChat.id] : null}
     {@const tgState = telegramStateFor(ctxChat?.id)}

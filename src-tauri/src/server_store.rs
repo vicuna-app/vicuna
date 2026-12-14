@@ -455,6 +455,19 @@ pub(crate) async fn merge_chats(
                 extra["skillsEnabled"] = json!(enabled);
                 chat.extra = Some(extra.to_string());
             }
+            // new sessions snapshot permission defaults (global < workspace);
+            // values the client already set win
+            if !exists {
+                let defaults = crate::workspace_defaults::permission_defaults(chat.workspace.as_deref());
+                if !defaults.is_empty() {
+                    for (k, v) in defaults {
+                        if extra.pointer(&format!("/permissions/{k}")).is_none() {
+                            extra["permissions"][k] = v;
+                        }
+                    }
+                    chat.extra = Some(extra.to_string());
+                }
+            }
         }
         let rev = cur_rev + 1;
         sqlx::query(
