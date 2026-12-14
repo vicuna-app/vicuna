@@ -1008,6 +1008,17 @@ async fn dispatch(
             };
             Ok(serde_json::json!(crate::workspace_defaults::set_mcp(&s("workspace")?, enabled)?))
         }
+        "permissions_get_defaults" => Ok(serde_json::json!({
+            "global": crate::workspace_defaults::global_permissions(),
+            "workspace": crate::workspace_defaults::get(args["workspace"].as_str()).permissions,
+        })),
+        "permissions_set_defaults" => {
+            Ok(serde_json::json!(crate::workspace_defaults::set_global_permissions(&args["permissions"])?))
+        }
+        "permissions_set_workspace_defaults" => {
+            let p = args.get("permissions").filter(|v| !v.is_null());
+            Ok(serde_json::json!(crate::workspace_defaults::set_permissions(&s("workspace")?, p)?))
+        }
         "skills_set_workspace_defaults" => {
             let enabled = match args.get("skillsEnabled").filter(|v| !v.is_null()) {
                 Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("bad skill defaults: {e}"))?),
@@ -1705,6 +1716,9 @@ pub const API_ACTIONS: &[&str] = &[
     "skills_set_workspace_defaults",
     "mcp_set_workspace_defaults",
     "workspace_defaults_get",
+    "permissions_get_defaults",
+    "permissions_set_defaults",
+    "permissions_set_workspace_defaults",
     "telegram_list",
     "telegram_remove",
     "telegram_save",
