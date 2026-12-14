@@ -100,8 +100,10 @@
     {#if serverPersist}
       <button class="ctx-item" data-testid="permissions-item" onclick={() => openPermissions(menu.chatId)}>Permissions…</button>
     {/if}
-    <button class="ctx-item" data-testid="mcps-item" onclick={() => openMcp(menu.chatId)}>MCPs…</button>
-    <button class="ctx-item" data-testid="skills-item" onclick={() => openSkills(menu.chatId)}>Skills…</button>
+    {#if ctxChat?.mode === "work"}
+      <button class="ctx-item" data-testid="mcps-item" onclick={() => openMcp(menu.chatId)}>MCPs…</button>
+      <button class="ctx-item" data-testid="skills-item" onclick={() => openSkills(menu.chatId)}>Skills…</button>
+    {/if}
     {@const tgSnap = ctxChat ? telegramStatuses[ctxChat.id] : null}
     {@const tgState = telegramStateFor(ctxChat?.id)}
     {#if ctxChat?.role === "lead"}
