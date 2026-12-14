@@ -1776,6 +1776,7 @@
   function newChat() {
     mcp.homeMcpEnabled = undefined;
     homeSkillsEnabled = undefined;
+    homePermissions = undefined;
     // navigating never touches live turns: other sessions keep streaming or
     // working in the background (sidebar shimmer shows them)
     // the composer box is global: New never touches the textbox.
@@ -3314,6 +3315,11 @@
   async function setSessionPermission(key: "read" | "message" | "remote" | "reportHops", value: boolean | number) {
     const id = permissionsFor;
     if (!id || permissionBusy) return;
+    if (id === HOME_PERMS) {
+      // the empty starter: a draft applied when the first send creates the session
+      homePermissions = { ...homePermissions, [key]: value };
+      return;
+    }
     if (!serverPersist) {
       error = "Permissions require server-backed session persistence.";
       return;
@@ -3328,8 +3334,32 @@
 
   // the session's explicit choices (a lead's implicit messaging stays out of
   // the defaults: sanitize on the server drops message:false anyway)
+  // "New session" permissions: the starter folder's saved defaults (global,
+  // replaced by a workspace entry) overlaid with the user's draft
+  const HOME_PERMS = "__home__";
+  let homePermissions = $state<PermissionDefaults>();
+  let homePermDefaults = $state<PermissionDefaults>({});
+  $effect(() => {
+    if (permissionsFor !== HOME_PERMS) return;
+    const ws = defaultsWorkspace;
+    let live = true;
+    void invokeOrBridge<{ global?: PermissionDefaults; workspace?: PermissionDefaults | null }>("permissions_get_defaults", { workspace: ws })
+      .then((d) => { if (live) homePermDefaults = d?.workspace ?? d?.global ?? {}; })
+      .catch(() => { if (live) homePermDefaults = {}; });
+    return () => { live = false; };
+  });
+  const homePermChat = $derived({
+    id: HOME_PERMS,
+    title: "New session",
+    createdAt: 0,
+    updatedAt: 0,
+    messages: [],
+    mode: "work",
+    workspace: defaultsWorkspace,
+    permissions: { ...homePermDefaults, ...homePermissions }
+  } as Chat);
   function permissionSnapshot(id: string): PermissionDefaults | null {
-    const c = chats.find((x) => x.id === id);
+    const c = id === HOME_PERMS ? homePermChat : chats.find((x) => x.id === id);
     if (!c) return null;
     const p = sessionPermissions(c);
     return { read: p.read, message: c.permissions?.message ?? false, remote: p.remote, reportHops: p.reportHops };
@@ -3339,7 +3369,7 @@
     if (snap) await savePermissionDefaults(snap);
   }
   async function setPermissionsAsWorkspaceDefault() {
-    const c = chats.find((x) => x.id === permissionsFor);
+    const c = permissionsFor === HOME_PERMS ? homePermChat : chats.find((x) => x.id === permissionsFor);
     const snap = permissionsFor ? permissionSnapshot(permissionsFor) : null;
     if (!c || !snap || !hasWorkspace(c.workspace)) return;
     await savePermissionWorkspaceDefaults(c.workspace.trim(), snap);
@@ -4725,12 +4755,14 @@
         mode: effectiveMode,
         mcpEnabled: initMcp,
         skillsEnabled: initSkills,
+        ...(effectiveMode === "work" && homePermissions ? { permissions: { ...homePermissions } } : {}),
         workspace: effectiveMode === "work" ? workRoot : null
       };
       chats = [chat, ...chats];
       if (effectiveMode === "work") {
         mcp.homeMcpEnabled = undefined;
         homeSkillsEnabled = undefined;
+        homePermissions = undefined;
       }
       activeId = chat.id;
       isPinned = true;
@@ -9353,8 +9385,8 @@
                 <span class="mcp-dot" data-testid="skills-dot">{skillsEnabledCount}</span>
               {/if}
             </button>
-            {#if serverPersist && activeChat && activeChat.mode === "work"}
-              {@const permId = activeChat.id}
+            {#if serverPersist && (!activeChat || activeChat.mode === "work")}
+              {@const permId = activeChat?.id ?? HOME_PERMS}
               <button
                 class="icon-btn mcp-btn"
                 data-testid="permissions-btn"
@@ -9931,7 +9963,7 @@
   />
 {/if}
 {#if permissionsFor}
-  {@const permChat = chats.find((c) => c.id === permissionsFor)}
+  {@const permChat = permissionsFor === HOME_PERMS ? homePermChat : chats.find((c) => c.id === permissionsFor)}
   {#if permChat}
     <PermissionsModal chat={permChat} busy={permissionBusy} onSet={setSessionPermission} onSetDefault={setPermissionsAsDefault} onSetWorkspaceDefault={setPermissionsAsWorkspaceDefault} onClose={() => (permissionsFor = null)} />
   {/if}
