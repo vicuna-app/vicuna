@@ -8,6 +8,7 @@
     validateSkillSlug,
     type SkillSummary
   } from "$lib/skills";
+  import { workspaceDefaultTitle } from "$lib/workspaceDefaults";
 
   let {
     skills = [],
@@ -16,6 +17,8 @@
     onToggleSkill,
     onDeleteSkill,
     onSetDefault,
+    workspace = null,
+    onSetWorkspaceDefault,
     onEdit,
     onClose
   }: {
@@ -25,6 +28,8 @@
     onToggleSkill: (slug: string, enabled: boolean) => Promise<void>;
     onDeleteSkill: (slug: string) => Promise<void>;
     onSetDefault: () => Promise<void>;
+    workspace?: string | null;
+    onSetWorkspaceDefault?: () => Promise<void>;
     onEdit: (skill: SkillSummary) => void;
     onClose: () => void;
   } = $props();
@@ -47,14 +52,15 @@
 
   const enabledCount = $derived(enabledSkillCount(skills));
 
-  async function setDefault() {
+  async function setDefault(scope: "global" | "workspace" = "global") {
     savingDefaults = true;
     defaultFeedback = "";
     err = null;
     clearTimeout(defaultTimer);
     try {
-      await onSetDefault();
-      defaultFeedback = "Saved as default";
+      if (scope === "workspace") await onSetWorkspaceDefault?.();
+      else await onSetDefault();
+      defaultFeedback = scope === "workspace" ? "Saved for this workspace" : "Saved as default";
       defaultTimer = setTimeout(() => { defaultFeedback = ""; }, 2500);
     } catch (e) {
       err = e instanceof Error ? e.message : String(e);
@@ -190,11 +196,24 @@
           type="button"
           class="sk-btn small"
           data-testid="set-default-skills-btn"
-          onclick={setDefault}
+          onclick={() => setDefault()}
           disabled={!loaded || savingDefaults || busySlug !== null}
+          title="Save these switches as the default for new Work sessions in every folder."
         >
           {savingDefaults ? "Saving…" : "Set default"}
         </button>
+        {#if onSetWorkspaceDefault}
+          <button
+            type="button"
+            class="sk-btn small"
+            data-testid="set-workspace-default-skills-btn"
+            onclick={() => setDefault("workspace")}
+            disabled={!workspace || !loaded || savingDefaults || busySlug !== null}
+            title={workspaceDefaultTitle("skills", workspace)}
+          >
+            Set workspace default
+          </button>
+        {/if}
       {/if}
       <button
         type="button"
@@ -338,7 +357,7 @@
 
   <div class="sk-foot">
     <span class="sk-hint">
-      Enabled skills load in this Work session. Set default saves these switches for new sessions. Agents can also manage skills via <code>manage_skills</code>.
+      Enabled skills load in this Work session. Set default saves these switches for new sessions; Set workspace default saves them for new sessions in this folder only. Agents can also manage skills via <code>manage_skills</code>.
     </span>
   </div>
 </div>

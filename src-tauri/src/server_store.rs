@@ -451,7 +451,7 @@ pub(crate) async fn merge_chats(
             if crate::skills::selection(&extra).is_none() {
                 let old: Option<String> = current.as_ref().and_then(|row| row.try_get("extra").ok()).flatten();
                 let enabled = crate::skills::selection(&crate::mcp::extra_object(old.as_deref()))
-                    .unwrap_or_else(crate::skills::defaults);
+                    .unwrap_or_else(|| crate::workspace_defaults::skill_defaults(chat.workspace.as_deref()));
                 extra["skillsEnabled"] = json!(enabled);
                 chat.extra = Some(extra.to_string());
             }
@@ -633,7 +633,7 @@ pub async fn create_chat(pool: &SqlitePool, chat: &Value) -> Result<(), String> 
             let mut extra = crate::mcp::extra_object(row.extra.as_deref());
             let selection = crate::mcp::SessionSelection::from_extra(&extra);
             if selection.enabled.is_none() {
-                extra["mcpEnabled"] = json!(selection.resolve(&crate::mcp::defaults()));
+                extra["mcpEnabled"] = json!(selection.resolve(&crate::workspace_defaults::mcp_defaults(row.workspace.as_deref())));
                 row.extra = Some(extra.to_string());
             }
         }

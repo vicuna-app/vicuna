@@ -1,3 +1,4 @@
+import { getWorkspaceDefaults } from "./workspaceDefaults";
 import { type McpEnabledMap, type McpServerConfig, listMcpServers, resolveMcpEnabled } from "./mcp";
 import { createReleaseNotesPreview, fetchGithubReleaseNotesMetadata, APP_UPDATE_RELEASES_URL } from "./appUpdate";
 import { type OpenRouterKeyInfo, formatUsd } from "./openrouter";
@@ -43,9 +44,12 @@ export interface LaterAsk {
   images: string[];
 }
 
-export async function newMcpEnabled(draft?: McpEnabledMap, cached?: McpServerConfig[]): Promise<McpEnabledMap> {
-  const defaults = cached && cached.length > 0 ? cached : await listMcpServers();
-  return resolveMcpEnabled(defaults, { mcpEnabled: draft });
+export async function newMcpEnabled(draft?: McpEnabledMap, cached?: McpServerConfig[], workspace?: string | null): Promise<McpEnabledMap> {
+  const [defaults, ws] = await Promise.all([
+    cached && cached.length > 0 ? cached : listMcpServers(),
+    getWorkspaceDefaults(workspace)
+  ]);
+  return resolveMcpEnabled(defaults, { mcpEnabled: { ...ws.mcp, ...draft } });
 }
 
 export const scheduleTz = (() => {

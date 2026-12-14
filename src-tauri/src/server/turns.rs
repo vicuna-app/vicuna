@@ -251,7 +251,7 @@ pub async fn launch(st: &Arc<BridgeState>, p: LaunchParams) -> Result<String, St
     let skills_enabled = match (&st.db, &p.session_id) {
         (Some(db), Some(id)) => crate::server_store::session_skills(db, id).await?,
         _ => None,
-    }.or(p.skills_enabled).unwrap_or_else(crate::skills::defaults);
+    }.or(p.skills_enabled).unwrap_or_else(|| crate::workspace_defaults::skill_defaults(Some(&p.workspace)));
     let turn = Arc::new(TurnState::new().with_skills(skills_enabled));
     turn.lead.store(p.lead, Ordering::Relaxed);
     let turn_id = st.agent.next_turn(turn.clone());

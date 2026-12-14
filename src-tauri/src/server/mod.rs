@@ -997,6 +997,24 @@ async fn dispatch(
             crate::skills::set_defaults(&enabled)?;
             Ok(serde_json::Value::Null)
         }
+        "workspace_defaults_get" => {
+            let ws = args["workspace"].as_str();
+            Ok(serde_json::json!(crate::workspace_defaults::get(ws)))
+        }
+        "mcp_set_workspace_defaults" => {
+            let enabled = match args.get("enabled").filter(|v| !v.is_null()) {
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("bad MCP defaults: {e}"))?),
+                None => None,
+            };
+            Ok(serde_json::json!(crate::workspace_defaults::set_mcp(&s("workspace")?, enabled)?))
+        }
+        "skills_set_workspace_defaults" => {
+            let enabled = match args.get("skillsEnabled").filter(|v| !v.is_null()) {
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("bad skill defaults: {e}"))?),
+                None => None,
+            };
+            Ok(serde_json::json!(crate::workspace_defaults::set_skills(&s("workspace")?, enabled)?))
+        }
         "skills_remove" => {
             let slug = s("slug")?;
             let _write = st.chat_lock.lock().await;
@@ -1684,6 +1702,9 @@ pub const API_ACTIONS: &[&str] = &[
     "skills_remove",
     "skills_save",
     "skills_set_defaults",
+    "skills_set_workspace_defaults",
+    "mcp_set_workspace_defaults",
+    "workspace_defaults_get",
     "telegram_list",
     "telegram_remove",
     "telegram_save",

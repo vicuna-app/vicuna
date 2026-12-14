@@ -1,7 +1,8 @@
 // MCP servers for the Work composer: the file-backed server list, live
 // connection state, the popup (Discover/Added, custom form, GitHub PAT prompt)
 // and per-session / default enablement. Created once by ChatApp.
-import { type McpServerConfig, type McpTool, type McpEnabledMap, toggleMcpEnabled, saveMcpDefaults, isMcpEnabled, saveMcpServer, isAuthError, listMcpServers, connectServer as connectMcpBackend, disconnectServer as disconnectMcpBackend, isFixedMcp, signInServer as signInMcpBackend, listServerTools as listMcpServerTools, loginPresent as loginPresentBackend, validateServer as validateMcpServer, parseStringMap as parseMcpStringMap, deleteMcpServer, signOutServer as signOutMcpBackend } from "./mcp";
+import { type McpServerConfig, type McpTool, type McpEnabledMap, toggleMcpEnabled, saveMcpDefaults, isMcpEnabled, resolveMcpEnabled, saveMcpServer, isAuthError, listMcpServers, connectServer as connectMcpBackend, disconnectServer as disconnectMcpBackend, isFixedMcp, signInServer as signInMcpBackend, listServerTools as listMcpServerTools, loginPresent as loginPresentBackend, validateServer as validateMcpServer, parseStringMap as parseMcpStringMap, deleteMcpServer, signOutServer as signOutMcpBackend } from "./mcp";
+import { saveMcpWorkspaceDefaults, hasWorkspace } from "./workspaceDefaults";
 import { BUILT_IN_MCPS, type BuiltinMcp, builtinToConfig } from "./mcp-builtins";
 import { tick } from "svelte";
 import { isBrowserMcpId } from "./browser";
@@ -10,6 +11,11 @@ import type { BrowserStatus } from "./browser";
 
 export interface McpStateDeps {
   readonly activeChat: Chat | null;
+  /** folder "Set workspace default" targets (null for No workspace) */
+  readonly defaultsWorkspace: string | null;
+  /** that folder's saved MCP switches, shown on the empty starter */
+  readonly homeWorkspaceMcp: McpEnabledMap | undefined;
+  readonly onWorkspaceDefaultsSaved: () => void;
   readonly serverAction: (action: string, args: Record<string, unknown>) => Promise<Chat | null | false>;
   readonly chats: Chat[];
   readonly save: () => void;
@@ -37,7 +43,7 @@ export function createMcpState(deps: McpStateDeps) {
     return mcpServers.find((s) => s.id === id);
   }
   function currentMcpSelection() {
-    return deps.activeChat ?? { mcpEnabled: homeMcpEnabled };
+    return deps.activeChat ?? { mcpEnabled: deps.homeWorkspaceMcp || homeMcpEnabled ? { ...deps.homeWorkspaceMcp, ...homeMcpEnabled } : undefined };
   }
   async function setMcpForSession(sid: string | null, id: string, enabled: boolean) {
     if (sid === null) {
@@ -59,6 +65,23 @@ export function createMcpState(deps: McpStateDeps) {
     try {
       mcpServers = await saveMcpDefaults(mcpServers, currentMcpSelection());
       mcpDefaultFeedback = "Saved as default";
+      mcpDefaultTimer = setTimeout(() => { mcpDefaultFeedback = ""; }, 2500);
+    } catch (e) {
+      mcpDefaultFeedback = String(e);
+    } finally {
+      mcpSavingDefaults = false;
+    }
+  }
+  async function setMcpWorkspaceDefaults() {
+    const ws = deps.defaultsWorkspace;
+    if (!hasWorkspace(ws)) return;
+    mcpSavingDefaults = true;
+    mcpDefaultFeedback = "";
+    clearTimeout(mcpDefaultTimer);
+    try {
+      await saveMcpWorkspaceDefaults(ws, resolveMcpEnabled(mcpServers, currentMcpSelection()));
+      deps.onWorkspaceDefaultsSaved();
+      mcpDefaultFeedback = "Saved for this workspace";
       mcpDefaultTimer = setTimeout(() => { mcpDefaultFeedback = ""; }, 2500);
     } catch (e) {
       mcpDefaultFeedback = String(e);
@@ -506,6 +529,8 @@ export function createMcpState(deps: McpStateDeps) {
     currentMcpSelection,
     setMcpForSession,
     setMcpDefaults,
+    setMcpWorkspaceDefaults,
+    get defaultsWorkspace() { return deps.defaultsWorkspace; },
     get mcpBusy() { return mcpBusy; },
     set mcpBusy(v) { mcpBusy = v; },
     mcpIsBusy,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { workspaceDefaultTitle } from "$lib/workspaceDefaults";
   import { isTauriRuntime } from "$lib/ollama";
   import { describeServer as describeMcpServer, type McpServerConfig, type McpTool } from "$lib/mcp";
   import type { BuiltinMcp } from "$lib/mcp-builtins";
@@ -66,6 +67,8 @@
     deleteMcpServerEntry,
     signOutMcp,
     setMcpDefaults,
+    setMcpWorkspaceDefaults,
+    mcpWorkspace = null,
     refreshMcpTools,
     openTokenPage,
     savePatAndConnect
@@ -108,6 +111,8 @@
     deleteMcpServerEntry: (id: string) => Promise<void>;
     signOutMcp: () => Promise<void>;
     setMcpDefaults: () => Promise<void>;
+    setMcpWorkspaceDefaults: () => Promise<void>;
+    mcpWorkspace?: string | null;
     refreshMcpTools: (id: string) => Promise<void>;
     openTokenPage: (e: MouseEvent) => Promise<void>;
     savePatAndConnect: () => Promise<void>;
@@ -486,7 +491,8 @@
       <span class="mcp-file">~/vicuna/config/vicuna.json</span>
     {:else if mcpView === "custom"}
       <button class="mcp-add" data-testid="mcp-add-btn" onclick={() => openMcpForm()}>+ Custom</button>
-      <button class="mcp-add" data-testid="mcp-set-default-btn" disabled={mcpSavingDefaults || mcpBusy.length > 0} onclick={() => void setMcpDefaults()}>Set default</button>
+      <button class="mcp-add" data-testid="mcp-set-default-btn" disabled={mcpSavingDefaults || mcpBusy.length > 0} onclick={() => void setMcpDefaults()} title="Save these switches as the default for new Work sessions in every folder.">Set default</button>
+      <button class="mcp-add" data-testid="mcp-set-workspace-default-btn" disabled={!mcpWorkspace || mcpSavingDefaults || mcpBusy.length > 0} onclick={() => void setMcpWorkspaceDefaults()} title={workspaceDefaultTitle("MCP servers", mcpWorkspace)}>Set workspace default</button>
       {#if mcpDefaultFeedback}<span role="status" class="mcp-file">{mcpDefaultFeedback}</span>{/if}
       <button
         class="mcp-add"

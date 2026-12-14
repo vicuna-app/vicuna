@@ -83,6 +83,7 @@
   import GotoPaletteModal from "$lib/GotoPaletteModal.svelte";
   import ScheduleModals from "$lib/ScheduleModals.svelte";
   import McpPopup from "$lib/McpPopup.svelte";
+  import { getWorkspaceDefaults, hasWorkspace, saveSkillWorkspaceDefaults, type WorkspaceDefaults } from "$lib/workspaceDefaults";
   import ServerMenu from "$lib/ServerMenu.svelte";
   import SidebarSessionItem from "$lib/SidebarSessionItem.svelte";
   import SessionContextMenu from "$lib/SessionContextMenu.svelte";
@@ -444,8 +445,29 @@
   // Configs live in ~/vicuna/config/vicuna.json (opencode.json shape); the
   // file stores shared definitions and defaults. Work sessions store their
   // switches with chat metadata; connections are shared by the backend.
+  // "Set workspace default": the open session's folder, or the starter's
+  // folder on the empty view; null for "No workspace" (nothing to save).
+  const defaultsWorkspace = $derived.by(() => {
+    const ws = activeChat ? activeChat.workspace : pendingWorkspace;
+    return hasWorkspace(ws) ? ws.trim() : null;
+  });
+  // the starter folder's saved switches, so the dialogs show what a new
+  // session there will start with
+  let homeWsDefaults = $state<WorkspaceDefaults>({});
+  let wsDefaultsTick = $state(0);
+  $effect(() => {
+    const ws = activeChat ? null : defaultsWorkspace;
+    void wsDefaultsTick;
+    let live = true;
+    if (!ws) { homeWsDefaults = {}; return; }
+    void getWorkspaceDefaults(ws).then((d) => { if (live) homeWsDefaults = d; });
+    return () => { live = false; };
+  });
   const mcp = createMcpState({
     get activeChat() { return activeChat; },
+    get defaultsWorkspace() { return defaultsWorkspace; },
+    get homeWorkspaceMcp() { return homeWsDefaults.mcp; },
+    onWorkspaceDefaultsSaved: () => { wsDefaultsTick++; },
     serverAction,
     get chats() { return chats; },
     save,
@@ -1306,8 +1328,8 @@
           updatedAt: Date.now(),
           messages: [msg, reply],
           mode: "work",
-          mcpEnabled: await newMcpEnabled(),
-          skillsEnabled: await newSessionSkills(),
+          mcpEnabled: await newMcpEnabled(undefined, undefined, ws),
+          skillsEnabled: await newSessionSkills(undefined, ws),
           workspace: ws
         };
         chats = [chat, ...chats];
@@ -1469,8 +1491,8 @@
           updatedAt: Date.now(),
           messages: msgs,
           mode: "work",
-          mcpEnabled: await newMcpEnabled(),
-          skillsEnabled: await newSessionSkills(),
+          mcpEnabled: await newMcpEnabled(undefined, undefined, ws),
+          skillsEnabled: await newSessionSkills(undefined, ws),
           workspace: ws,
           engine: engine || engineId(workEngineInfo),
           workModel: str("model") || null,
@@ -2855,8 +2877,8 @@
       updatedAt: Date.now(),
       messages: [],
       mode: "work",
-      mcpEnabled: serverSessionTools ? undefined : await newMcpEnabled(),
-      skillsEnabled: serverSessionTools ? undefined : await newSessionSkills(),
+      mcpEnabled: serverSessionTools ? undefined : await newMcpEnabled(undefined, undefined, canon),
+      skillsEnabled: serverSessionTools ? undefined : await newSessionSkills(undefined, canon),
       workspace: canon
     };
     if (serverSessionTools) {
@@ -3850,8 +3872,8 @@
       forkedFrom: { id: c.id, title: c.title },
       forkFromIndex: i,
       mode: c.mode ?? "chat",
-      mcpEnabled: c.mode === "work" ? await newMcpEnabled() : undefined,
-      skillsEnabled: c.mode === "work" ? await newSessionSkills() : undefined,
+      mcpEnabled: c.mode === "work" ? await newMcpEnabled(undefined, undefined, c.workspace) : undefined,
+      skillsEnabled: c.mode === "work" ? await newSessionSkills(undefined, c.workspace) : undefined,
       workspace: c.workspace ?? null
     };
     if (!made) chats = [fork, ...chats];
@@ -4618,7 +4640,7 @@
       // through the proxy — the composer would look stuck on empty.
       const titleSrc = text || (images ? "Image" : (firstUploadName ?? "New session"));
       const [initMcp, initSkills] = effectiveMode === "work"
-        ? await Promise.all([newMcpEnabled(mcp.homeMcpEnabled, mcp.mcpServers), newSessionSkills(homeSkillsEnabled)])
+        ? await Promise.all([newMcpEnabled(mcp.homeMcpEnabled, mcp.mcpServers, workRoot), newSessionSkills(homeSkillsEnabled, workRoot)])
         : [undefined, undefined];
       const now = Date.now();
       chat = {
@@ -4647,7 +4669,7 @@
     } else {
       if (chat.messages.length === 0) {
         if (chat.skillsEnabled === undefined && effectiveMode === "work") {
-          chat.skillsEnabled = await newSessionSkills();
+          chat.skillsEnabled = await newSessionSkills(undefined, workRoot);
         }
         chat.mode = effectiveMode;
         if (effectiveMode === "work") chat.workspace = workRoot;
@@ -5335,7 +5357,7 @@
   let homeSkillsEnabled = $state<SkillsEnabledMap>();
   const skillsList = $derived(activeChat
     ? resolveSkills(skillDefinitions, activeChat.skillsEnabled)
-    : resolveSkills(skillDefinitions, newSkillSelection(skillDefinitions, homeSkillsEnabled)));
+    : resolveSkills(skillDefinitions, newSkillSelection(skillDefinitions, homeWsDefaults.skills || homeSkillsEnabled ? { ...homeWsDefaults.skills, ...homeSkillsEnabled } : undefined)));
   const skillsEnabledCount = $derived(enabledSkillCount(skillsList));
 
   async function refreshSkills() {
@@ -5347,13 +5369,22 @@
     }
   }
 
-  async function newSessionSkills(draft?: SkillsEnabledMap) {
+  async function newSessionSkills(draft?: SkillsEnabledMap, workspace?: string | null) {
+    const ws = (await getWorkspaceDefaults(workspace)).skills;
+    if (ws) draft = { ...ws, ...draft };
     if (skillsLoaded) return newSkillSelection(skillDefinitions, draft);
     try {
       return newSkillSelection(await listSkills(), draft);
     } catch {
       return skillsLoaded ? newSkillSelection(skillDefinitions, draft) : undefined;
     }
+  }
+
+  async function setSkillsAsWorkspaceDefault() {
+    const ws = defaultsWorkspace;
+    if (!ws) return;
+    await saveSkillWorkspaceDefaults(ws, skillSwitches(skillsList));
+    wsDefaultsTick++;
   }
 
   async function setSkillForSession(sid: string | null, slug: string, enabled: boolean) {
@@ -7616,8 +7647,8 @@
         { role: "assistant", content: "", thinking: "", model: selectedModel, createdAt: Date.now() }
       ],
       mode: "work",
-      mcpEnabled: await newMcpEnabled(),
-      skillsEnabled: await newSessionSkills(),
+      mcpEnabled: await newMcpEnabled(undefined, undefined, ws),
+      skillsEnabled: await newSessionSkills(undefined, ws),
       workspace: ws || null,
       forkedFrom: { id: src.id, title: src.title },
       forkFromIndex: null
@@ -9599,6 +9630,8 @@
         deleteMcpServerEntry={mcp.deleteMcpServerEntry}
         signOutMcp={mcp.signOutMcp}
         setMcpDefaults={mcp.setMcpDefaults}
+        setMcpWorkspaceDefaults={mcp.setMcpWorkspaceDefaults}
+        mcpWorkspace={mcp.defaultsWorkspace}
         refreshMcpTools={mcp.refreshMcpTools}
         {openTokenPage}
         savePatAndConnect={mcp.savePatAndConnect}
@@ -10050,6 +10083,8 @@
     loaded={skillsLoaded}
     onToggleSkill={(slug, enabled) => setSkillForSession(activeChat?.id ?? null, slug, enabled)}
     onSetDefault={setSkillsAsDefault}
+    workspace={defaultsWorkspace}
+    onSetWorkspaceDefault={setSkillsAsWorkspaceDefault}
     onCreate={async (slug, content) => {
       const created = await saveSkill(slug, content);
       await refreshSkills();
