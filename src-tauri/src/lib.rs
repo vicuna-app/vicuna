@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager, WindowEvent};
 
 pub mod ipc;
 pub mod version;
+pub mod workspace_defaults;
 pub mod acp;
 pub mod agy;
 pub mod agy_accounts;
