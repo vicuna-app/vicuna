@@ -493,7 +493,6 @@
       <button class="mcp-add" data-testid="mcp-add-btn" onclick={() => openMcpForm()}>+ Custom</button>
       <button class="mcp-add" data-testid="mcp-set-default-btn" disabled={mcpSavingDefaults || mcpBusy.length > 0} onclick={() => void setMcpDefaults()} title="Save these switches as the default for new Work sessions in every folder.">Set default</button>
       <button class="mcp-add" data-testid="mcp-set-workspace-default-btn" disabled={!mcpWorkspace || mcpSavingDefaults || mcpBusy.length > 0} onclick={() => void setMcpWorkspaceDefaults()} title={workspaceDefaultTitle("MCP servers", mcpWorkspace)}>Set workspace default</button>
-      {#if mcpDefaultFeedback}<span role="status" class="mcp-file">{mcpDefaultFeedback}</span>{/if}
       <button
         class="mcp-add"
         data-testid="mcp-refresh-btn"
@@ -507,6 +506,9 @@
       <span class="mcp-file">~/vicuna/config/vicuna.json</span>
     {/if}
   </div>
+  {#if mcpDefaultFeedback}
+    <div class="mcp-feedback" role="status" data-testid="mcp-default-feedback">{mcpDefaultFeedback}</div>
+  {/if}
   {#if mcpPatFor}
     {@const patCfg = findMcpServer(mcpPatFor ?? "")}
     <div
@@ -639,14 +641,25 @@
   .mcp-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-dim); cursor: pointer; }
   .mcp-check input { accent-color: var(--accent); }
   .mcp-loginrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .mcp-foot { display: flex; align-items: center; gap: 12px; margin-top: 14px; padding-top: 10px; font-size: 14px; color: var(--text); }
-  .mcp-hint { color: var(--text); }
+  .mcp-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 14px; padding-top: 10px; font-size: 14px; color: var(--text); }
+  .mcp-hint { color: var(--text); white-space: nowrap; }
   .mcp-key { color: var(--faint); }
   .mcp-spacer { flex: 1; }
-  .mcp-add { border: none; background: transparent; color: var(--muted-2); font: inherit; font-size: 13px; cursor: pointer; padding: 4px 6px; border-radius: 6px; }
+  .mcp-add { border: none; background: transparent; color: var(--muted-2); font: inherit; font-size: 13px; cursor: pointer; padding: 4px 6px; border-radius: 6px; white-space: nowrap; }
   .mcp-add:hover { background: var(--hover); color: var(--text); }
   .mcp-add:disabled { opacity: .5; cursor: default; }
-  .mcp-file { font-size: 11.5px; color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .mcp-file { font-size: 11.5px; color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+  /* Save confirmation (or error) is an overlay pill above the footer: it takes
+     no layout space, so it never squeezes/wraps the footer buttons. */
+  .mcp-feedback {
+    position: absolute; left: 50%; bottom: 56px; transform: translateX(-50%); z-index: 3;
+    max-width: calc(100% - 36px); padding: 6px 12px; border-radius: 999px; text-align: center;
+    background: var(--card); border: 1px solid var(--border-3, var(--border-2));
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); color: var(--text); font-size: 12.5px;
+    pointer-events: none; overflow-wrap: anywhere; animation: mcp-feedback-in 0.14s ease-out;
+  }
+  @keyframes mcp-feedback-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+  @media (prefers-reduced-motion: reduce) { .mcp-feedback { animation: none; } }
   .mcp-pat-veil { position: absolute; inset: 0; z-index: 5; border-radius: 14px; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
   .mcp-pat-card { width: 100%; max-width: 380px; background: var(--bg); border: 1px solid var(--border-2); border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,.4); padding: 18px; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; }
   .mcp-pat-title { font-size: 16px; font-weight: 800; }

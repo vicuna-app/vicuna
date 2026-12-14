@@ -228,7 +228,7 @@
   </div>
 
   {#if defaultFeedback}
-    <div class="sk-muted" role="status">{defaultFeedback}</div>
+    <div class="sk-feedback" role="status" data-testid="skills-default-feedback">{defaultFeedback}</div>
   {/if}
 
   {#if err}
@@ -387,6 +387,17 @@
     color: var(--err-text, var(--danger)); background: var(--err-bg, color-mix(in srgb, var(--danger) 10%, transparent));
     border-radius: 10px; padding: 8px 10px; font-size: 12.5px; overflow-wrap: anywhere;
   }
+  /* Save confirmation is an overlay pill (like the app notice toast): it takes
+     no layout space, so appearing/disappearing never shifts the centered card. */
+  .sk-feedback {
+    position: absolute; left: 50%; top: 52px; transform: translateX(-50%); z-index: 2;
+    max-width: calc(100% - 36px); padding: 6px 12px; border-radius: 999px; text-align: center;
+    background: var(--card); border: 1px solid var(--border-3, var(--border-2));
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); color: var(--text); font-size: 12.5px;
+    pointer-events: none; overflow-wrap: anywhere; animation: sk-feedback-in 0.14s ease-out;
+  }
+  @keyframes sk-feedback-in { from { opacity: 0; transform: translate(-50%, -4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+  @media (prefers-reduced-motion: reduce) { .sk-feedback { animation: none; } }
   .sk-form {
     border: 1px solid var(--border-2); border-radius: 12px; padding: 12px;
     display: flex; flex-direction: column; gap: 10px; background: var(--item-bg);
