@@ -168,7 +168,7 @@
   import { createMessagingBridgesState } from "$lib/messagingBridgesState.svelte";
   import { createTerminalsState } from "$lib/terminalsState.svelte";
   import { MESSAGE_PAGE, TAIL_FETCH, LOAD_EARLIER_PX, renderStart, earlierStart, windowRows, type TailPreview } from "$lib/messageWindow";
-  import { dateSeparators, dayLabels } from "$lib/dateSeparators";
+  import { dateJumpIndex, dateSeparators, dayLabels, type DateJump } from "$lib/dateSeparators";
 
   let { sessionId = null }: { sessionId: string | null } = $props();
 
@@ -750,6 +750,48 @@
     if (floatingDateTimer) clearTimeout(floatingDateTimer);
     floatingDateTimer = setTimeout(() => { floatingDateVisible = false; }, 2000);
   }
+  /** the pill doubles as a "Jump to:" dropdown; hovering keeps it up */
+  let dateMenuOpen = $state(false);
+  let datePickOpen = $state(false);
+  let datePickValue = $state("");
+  let dateHover = $state(false);
+  const datePillShown = $derived(floatingDate != null && (floatingDateVisible || dateHover || dateMenuOpen || datePickOpen));
+  $effect(() => { activeId; dateMenuOpen = false; datePickOpen = false; });
+  function closeDateMenu() { dateMenuOpen = false; datePickOpen = false; }
+  $effect(() => {
+    if (!dateMenuOpen && !datePickOpen) return;
+    const away = (e: PointerEvent) => { if (!(e.target as Element | null)?.closest?.(".date-float-wrap")) closeDateMenu(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") closeDateMenu(); };
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", esc, true);
+    return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", esc, true); };
+  });
+  async function jumpToDate(kind: DateJump, date?: string) {
+    const chat = activeChat;
+    closeDateMenu();
+    if (!chat) return;
+    if (chat.partial) await ensureChatFull(chat);
+    const cur = chats.find((c) => c.id === chat.id) ?? chat;
+    const i = dateJumpIndex(cur.messages, kind, { date });
+    if (i == null) { flashNotice("No dated messages to jump to"); return; }
+    if (i === "after") {
+      const when = kind === "today" ? "today" : kind === "yesterday" ? "since yesterday" : kind === "week" ? "in the last week" : kind === "month" ? "in the last month" : "on or after that date";
+      flashNotice(`No messages ${when}, showing the latest`);
+      jumpToBottom();
+      return;
+    }
+    await jumpToMessage(i, "start");
+    // bring the day separator above it into view too
+    const sep = messagesEl?.querySelector<HTMLElement>(`[data-msg-index="${i}"]`)?.previousElementSibling;
+    if (sep?.classList.contains("date-sep")) sep.scrollIntoView({ block: "start" });
+    showFloatingDate();
+  }
+  function openDatePick() {
+    dateMenuOpen = false;
+    const d = new Date();
+    if (!datePickValue) datePickValue = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    datePickOpen = true;
+  }
 
   /** add a page of earlier messages when the reader nears the top (or the
    *  thread doesn't fill the view), keeping what's on screen in place */
@@ -779,7 +821,7 @@
   $effect(() => { activeId; threadSearchOpen = false; });
   /** scroll message `index` into view (paging earlier rows in when it is
    *  above the rendered window) and flash it */
-  async function jumpToMessage(index: number) {
+  async function jumpToMessage(index: number, block: ScrollLogicalPosition = "center") {
     const id = activeId;
     if (id == null) return;
     if (msgStart != null && index < msgStart) {
@@ -792,11 +834,11 @@
     isPinned = false;
     // instant, then once more after paging settles: a smooth scroll near the
     // top gets cut short when maybeLoadEarlier prepends a page under it
-    row.scrollIntoView({ block: "center" });
+    row.scrollIntoView({ block });
     await tick();
     await new Promise((r) => requestAnimationFrame(r));
     if (activeId !== id || !row.isConnected) return;
-    row.scrollIntoView({ block: "center" });
+    row.scrollIntoView({ block });
     row.classList.remove("search-flash");
     void row.offsetWidth;
     row.classList.add("search-flash");
@@ -8690,8 +8732,35 @@
         ontouchmove={onMessagesTouchMove}
         onpointerdown={onMessagesPointerDown}
       >
-        <div class="date-float-anchor" aria-hidden="true">
-          <div class="date-float" class:show={floatingDateVisible} data-testid="floating-date">{floatingDate ?? ""}</div>
+        <div class="date-float-anchor">
+          {#if floatingDate}
+            <div class="date-float-wrap" class:show={datePillShown} role="group" onmouseenter={() => (dateHover = true)} onmouseleave={() => (dateHover = false)}>
+              <button type="button" class="date-float" data-testid="floating-date" aria-haspopup="menu" aria-expanded={dateMenuOpen} tabindex={datePillShown ? 0 : -1} onclick={() => { datePickOpen = false; dateMenuOpen = !dateMenuOpen; }}>
+                <span>{floatingDate}</span>
+                <svg class="date-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              {#if dateMenuOpen}
+                <div class="date-menu" role="menu" data-testid="date-jump-menu" tabindex="-1">
+                  <div class="date-menu-head">Jump to:</div>
+                  {#each [["today", "Today"], ["yesterday", "Yesterday"], ["week", "Last Week"], ["month", "Last Month"], ["start", "The very beginning"]] as [k, label] (k)}
+                    <button type="button" role="menuitem" data-testid={`date-jump-${k}`} onclick={() => void jumpToDate(k as DateJump)}>{label}</button>
+                  {/each}
+                  <button type="button" role="menuitem" data-testid="date-jump-date" onclick={openDatePick}>A specific date…</button>
+                </div>
+              {/if}
+              {#if datePickOpen}
+                <form class="date-menu date-pick" data-testid="date-jump-picker" onsubmit={(e) => { e.preventDefault(); if (datePickValue) void jumpToDate("date", datePickValue); }}>
+                  <div class="date-menu-head">Jump to date</div>
+                  <!-- svelte-ignore a11y_autofocus -->
+                  <input type="date" bind:value={datePickValue} autofocus data-testid="date-jump-input" />
+                  <div class="date-pick-row">
+                    <button type="button" class="date-pick-cancel" onclick={closeDateMenu}>Cancel</button>
+                    <button type="submit" class="date-pick-go" disabled={!datePickValue}>Go</button>
+                  </div>
+                </form>
+              {/if}
+            </div>
+          {/if}
         </div>
         {#if forkInfo && forkNoteIndex == null}
           {@render forkNote(forkInfo.title, forkInfo.id, "Continue from chat")}
@@ -10193,8 +10262,21 @@
   /* Signal-style day pill: quieter than any bubble, centered over the thread */
   .date-float-anchor { position: sticky; top: 0; height: 0; margin-bottom: -14px; z-index: 5; display: flex; justify-content: center; pointer-events: none; overflow: visible; }
   .date-float { margin-top: 10px; height: fit-content; font-size: 13px; font-weight: 600; color: var(--text, inherit); background: color-mix(in srgb, var(--bg, #fff) 88%, transparent); backdrop-filter: blur(6px); border: 1px solid var(--border, transparent); border-radius: 999px; padding: 4px 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); opacity: 0; transform: translateY(-4px); transition: opacity 0.25s ease, transform 0.25s ease; }
-  .date-float.show { opacity: 1; transform: none; }
-  .date-float:empty { display: none; }
+  .date-float-wrap { position: relative; align-self: flex-start; display: flex; flex-direction: column; align-items: center; opacity: 0; transform: translateY(-4px); transition: opacity 0.25s ease, transform 0.25s ease; pointer-events: none; }
+  .date-float-wrap.show { opacity: 1; transform: none; pointer-events: auto; }
+  .date-float-wrap .date-float { opacity: 1; transform: none; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-family: inherit; }
+  .date-float-wrap .date-float:hover { border-color: var(--accent, var(--border)); }
+  .date-caret { opacity: 0.65; }
+  .date-menu { position: absolute; top: calc(100% + 6px); min-width: 190px; display: flex; flex-direction: column; padding: 4px; background: var(--bg, #fff); border: 1px solid var(--border, #ddd); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); z-index: 7; }
+  .date-menu > button { text-align: left; background: none; border: 0; color: inherit; font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  .date-menu > button:hover, .date-menu > button:focus-visible { background: var(--hover, rgba(127, 127, 127, 0.12)); outline: none; }
+  .date-menu-head { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted, #888); padding: 6px 10px 4px; }
+  .date-pick { gap: 6px; padding: 6px 8px 8px; }
+  .date-pick input { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border, #ccc); background: var(--input-bg, transparent); color: inherit; color-scheme: light dark; }
+  .date-pick-row { display: flex; justify-content: flex-end; gap: 6px; }
+  .date-pick-row button { font: inherit; font-size: 12.5px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border, #ccc); background: none; color: inherit; cursor: pointer; }
+  .date-pick-go { background: var(--accent, #3a7) !important; color: var(--accent-fg, #fff) !important; border-color: transparent !important; }
+  .date-pick-go:disabled { opacity: 0.5; cursor: default; }
   .date-sep { align-self: center; text-align: center; font-size: 11.5px; font-weight: 500; letter-spacing: 0.01em; color: var(--muted-2, var(--muted, #888)); background: var(--item-bg, var(--hover, transparent)); border: 1px solid var(--border, transparent); border-radius: 999px; padding: 3px 10px; margin: 10px auto 2px; width: fit-content; }
   .skel-thread { display: flex; flex-direction: column; gap: 22px; padding: 24px 0; max-width: 760px; width: 100%; margin: 0 auto; }
   .skel-bubble { align-self: flex-end; height: 38px; border-radius: 14px; }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dateSeparators, dayLabels } from "../src/lib/dateSeparators.ts";
+import { dateJumpIndex, dateSeparators, dayLabels } from "../src/lib/dateSeparators.ts";
 
 const at = (y: number, mo: number, d: number, h = 12, mi = 0): number =>
   new Date(y, mo, d, h, mi).getTime();
@@ -131,4 +131,26 @@ test("dayLabels names every row's day, even when its separator lies above the wi
     ["Yesterday", "Yesterday", "Today"]
   );
   assert.deepEqual(dayLabels([{}, {}], { now }), [null, null]);
+});
+
+test("Jump to lands on the first message on or after the chosen day", () => {
+  const now = at(2026, 11, 14, 15);
+  const msgs = [
+    { createdAt: at(2026, 9, 1) },   // 0: Oct 1
+    { createdAt: null },             // 1: untimed
+    { createdAt: at(2026, 10, 20) }, // 2: Nov 20
+    { createdAt: at(2026, 11, 8) },  // 3: Dec 8
+    { createdAt: at(2026, 11, 13, 23) }, // 4: yesterday
+    { createdAt: at(2026, 11, 14, 0, 5) } // 5: today
+  ];
+  assert.equal(dateJumpIndex(msgs, "start", { now }), 0);
+  assert.equal(dateJumpIndex(msgs, "today", { now }), 5);
+  assert.equal(dateJumpIndex(msgs, "yesterday", { now }), 4);
+  assert.equal(dateJumpIndex(msgs, "week", { now }), 3);
+  assert.equal(dateJumpIndex(msgs, "month", { now }), 2);
+  assert.equal(dateJumpIndex(msgs, "date", { now, date: "2026-11-01" }), 2);
+  assert.equal(dateJumpIndex(msgs, "date", { now, date: "2027-01-01" }), "after", "all older");
+  assert.equal(dateJumpIndex(msgs.slice(0, 5), "today", { now }), "after", "nothing today");
+  assert.equal(dateJumpIndex(msgs, "date", { now, date: "nope" }), null);
+  assert.equal(dateJumpIndex([{ createdAt: null }], "today", { now }), null);
 });

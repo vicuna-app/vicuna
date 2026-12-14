@@ -93,3 +93,43 @@ export function dayLabels(
     return current;
   });
 }
+
+export type DateJump = "today" | "yesterday" | "week" | "month" | "start" | "date";
+
+/** Local midnight of the day `daysAgo` before `now` (or of `date` = YYYY-MM-DD). */
+function jumpDayStart(kind: DateJump, now: number, date?: string): number | null {
+  const d = new Date(now);
+  if (kind === "date") {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date ?? "");
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime() : null;
+  }
+  const back = kind === "today" ? 0 : kind === "yesterday" ? 1 : kind === "week" ? 7 : 0;
+  const start = new Date(d.getFullYear(), d.getMonth() - (kind === "month" ? 1 : 0), d.getDate() - back);
+  return start.getTime();
+}
+
+/**
+ * The message index a "Jump to" pick lands on: the first timestamped message
+ * on or after the chosen day. "start" is always the first message. "after"
+ * when the whole transcript is older than that day (nothing to land on: the
+ * caller goes to the latest message and says so); null when no message
+ * carries a timestamp (nothing to anchor a date to).
+ */
+export function dateJumpIndex(
+  messages: readonly DatedMessage[],
+  kind: DateJump,
+  opts: { now?: number; date?: string } = {}
+): number | "after" | null {
+  if (!messages.length) return null;
+  if (kind === "start") return 0;
+  const from = jumpDayStart(kind, opts.now ?? Date.now(), opts.date);
+  if (from == null) return null;
+  let dated = false;
+  for (let i = 0; i < messages.length; i++) {
+    const ts = timestampOf(messages[i]?.createdAt);
+    if (ts == null) continue;
+    if (ts >= from) return i;
+    dated = true;
+  }
+  return dated ? "after" : null;
+}
