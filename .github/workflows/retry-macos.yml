@@ -1,0 +1,31 @@
+name: Retry release on runner shortage
+on:
+  workflow_run:
+    workflows: ["Build + release (macOS, Windows, Linux)"]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  retry:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -eu
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
+            -q '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+          [ -n "$jobs" ] || exit 0
+          starved=0
+          for id in $jobs; do
+            notes=$(gh api "repos/$REPO/check-runs/$id/annotations" -q '.[].message' || true)
+            ran=$(gh api "repos/$REPO/actions/jobs/$id" -q '[.steps[]? | select(.conclusion == "failure")] | length')
+            if printf '%s' "$notes" | grep -q "not acquired by Runner"; then starved=1
+            elif [ "$ran" -gt 0 ]; then echo "Real build failure: not retrying."; exit 0; fi
+          done
+          if [ "$starved" = 1 ]; then gh run rerun "$RUN_ID" --repo "$REPO" --failed; else echo "Nothing to retry."; fi
