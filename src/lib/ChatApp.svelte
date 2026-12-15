@@ -3340,7 +3340,7 @@
   let homePermissions = $state<PermissionDefaults>();
   let homePermDefaults = $state<PermissionDefaults>({});
   $effect(() => {
-    if (permissionsFor !== HOME_PERMS) return;
+    if (activeChat && permissionsFor !== HOME_PERMS) return;
     const ws = defaultsWorkspace;
     let live = true;
     void invokeOrBridge<{ global?: PermissionDefaults; workspace?: PermissionDefaults | null }>("permissions_get_defaults", { workspace: ws })
@@ -3358,6 +3358,12 @@
     workspace: defaultsWorkspace,
     permissions: { ...homePermDefaults, ...homePermissions }
   } as Chat);
+  // composer badge: how many of the dialog's checkboxes are on
+  const permissionsOnCount = $derived.by(() => {
+    const c = activeChat ?? homePermChat;
+    const p = sessionPermissions(c);
+    return [p.read, p.message, p.remote].filter(Boolean).length;
+  });
   function permissionSnapshot(id: string): PermissionDefaults | null {
     const c = id === HOME_PERMS ? homePermChat : chats.find((x) => x.id === id);
     if (!c) return null;
@@ -9391,11 +9397,14 @@
                 class="icon-btn mcp-btn"
                 data-testid="permissions-btn"
                 aria-label="Permissions"
-                title="Permissions"
+                title={`Permissions (${permissionsOnCount} of 3 on)`}
                 aria-pressed={permissionsFor === permId}
                 onclick={() => (permissionsFor = permId)}
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+                {#if permissionsOnCount}
+                  <span class="mcp-dot" data-testid="permissions-dot">{permissionsOnCount}</span>
+                {/if}
               </button>
             {/if}
             {@const rawWsPath = activeChat && activeMsgCount > 0 && activeChat.mode === "work" ? (activeChat.workspace ?? pendingWorkspace) : pendingWorkspace}
