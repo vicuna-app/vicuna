@@ -6,7 +6,7 @@
   import { invokeOrBridge } from "./bridge";
   import { installBlocked, type InstalledPlugin } from "./pluginTheme";
   import { accountSummary, commandLine, consentPayload, pendingConsent, type PluginHarness } from "./pluginHarness";
-  import { actionNotice, type PluginMcpActionResult, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, secretsState, type PluginMcpServer } from "./pluginMcp";
+  import { settingsPayload, actionNotice, type PluginMcpActionResult, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, secretsState, type PluginMcpServer } from "./pluginMcp";
   import PluginSecretsModal from "./PluginSecretsModal.svelte";
   import { newJobId, progressFraction, progressLabel, type InstallStatus } from "./installProgress";
   import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, KIND_LABEL, PAGE_SIZE, pageOf, safeImageUrl, sortCatalog, SORT_LABEL, type Catalog, type CatalogEntry, type CatalogSort } from "./pluginCatalog";
@@ -114,6 +114,22 @@
 
   /** A plugin MCP server's declared button: the server resolves tool + args
    *  from the manifest; an `open` action's loopback URL goes to the Browser tab. */
+  async function setMcpSetting(p: InstalledPlugin, s: PluginMcpServer, key: string, label: string, value: string) {
+    if (busy) return;
+    busy = `setting:${p.id}/${s.id}/${key}`;
+    error = "";
+    notice = "";
+    try {
+      const entry = await invokeOrBridge<InstalledPlugin>("plugin_mcp_set_settings", settingsPayload(p.id, s.id, key, value));
+      secretsSaved(entry);
+      notice = `${label} saved.`;
+    } catch (e: any) {
+      error = `${label}: ${e?.message ?? String(e)}`;
+    } finally {
+      busy = null;
+    }
+  }
+
   async function runMcpAction(p: InstalledPlugin, s: PluginMcpServer, a: { id: string; label: string; open: boolean }) {
     const key = `action:${p.id}/${s.id}/${a.id}`;
     if (busy) return;
@@ -579,6 +595,18 @@
                   </button>
                 {/each}
               {/if}
+              {#each m.settings ?? [] as x (x.key)}
+                <label class="pl-setting" title={x.description ?? ""} data-testid="plugin-mcp-setting-{p.id}-{m.id}-{x.key}">
+                  <span>{x.label}</span>
+                  {#if x.type === "color"}
+                    <input type="color" value={x.value ?? "#000000"} disabled={!!busy} onchange={(e) => setMcpSetting(p, m, x.key, x.label, e.currentTarget.value)} />
+                  {:else}
+                    <select value={x.value ?? ""} disabled={!!busy} onchange={(e) => setMcpSetting(p, m, x.key, x.label, e.currentTarget.value)}>
+                      {#each x.options ?? [] as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+                    </select>
+                  {/if}
+                </label>
+              {/each}
               {#if secretsState(m) !== "none"}
                 {@const ks = secretsState(m)}
                 <button class="pl-btn" data-testid="plugin-mcp-keys-{p.id}-{m.id}" title={ks === "missing" ? "A required key is not set" : ks === "ok" ? "All keys set" : "Some optional keys are not set"} onclick={() => (secretsFor = { pluginId: p.id, server: m })}>
@@ -688,6 +716,9 @@
   .pl-row { display: flex; gap: 8px; }
   .pl-input { flex: 1; min-width: 0; border: 1px solid var(--border-2); border-radius: 10px; padding: 8px 10px; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: transparent; color: var(--text); }
   .pl-input:focus { outline: none; border-color: var(--accent); }
+  .pl-setting { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  .pl-setting select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--card); border: 1px solid var(--border-2); border-radius: 999px; padding: 4px 8px; }
+  .pl-setting input[type="color"] { width: 28px; height: 24px; padding: 0; border: 1px solid var(--border-2); border-radius: 6px; background: transparent; cursor: pointer; }
   .pl-btn { border: 1px solid var(--border-2); background: transparent; color: var(--text); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
   .pl-btn:hover:not(:disabled) { background: var(--hover); }
   .pl-btn:disabled { opacity: 0.5; cursor: default; }

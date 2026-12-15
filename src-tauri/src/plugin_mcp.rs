@@ -38,6 +38,8 @@ const MAX_ARGS: usize = 32;
 const MAX_ENV: usize = 16;
 const MAX_SECRETS: usize = 8;
 const MAX_SECRET_VALUE: usize = 4096;
+const MAX_SETTINGS: usize = 8;
+const MAX_SETTING_OPTIONS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +81,35 @@ pub struct PluginMcpServer {
     /// and args from the installed manifest, never from the UI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<PluginMcpAction>,
+    /// User choices shown in Configure (a dropdown or a color), passed to a
+    /// stdio server as env. Only declared options / `#rrggbb` colors are
+    /// stored, so a setting can't carry arbitrary text into the server's env.
+    /// Values live in `~/vicuna/config/plugins/<id>-mcp-settings.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<PluginMcpSetting>,
+}
+
+/// One setting: `select` (one of `options`) or `color` (`#rrggbb`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginMcpSetting {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<PluginMcpSettingOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginMcpSettingOption {
+    pub value: String,
+    pub label: String,
 }
 
 /// One button: call `tool` with `args`; with `open`, a loopback URL in the
@@ -337,6 +368,7 @@ pub fn validate(plugin_id: &str, list: &[PluginMcpServer]) -> Result<(), String>
         }
         validate_secrets(s).map_err(e)?;
         validate_actions(s).map_err(e)?;
+        validate_settings(s).map_err(e)?;
     }
     Ok(())
 }
@@ -376,18 +408,24 @@ fn validate_actions(s: &PluginMcpServer) -> Result<(), String> {
 /// The consented server config and action for a button press, read from the
 /// installed manifest (the caller only names ids).
 pub fn find_action(plugin_id: &str, server: &str, action: &str) -> Result<(McpServerConfig, PluginMcpAction), String> {
+    let (cfg, s) = find_server(plugin_id, server)?;
+    let a = s.actions.iter().find(|a| a.id == action)
+        .ok_or_else(|| format!("MCP server {server} has no action {action:?}"))?;
+    Ok((cfg, a.clone()))
+}
+
+/// The consented runtime config of one plugin server, from the installed manifest.
+pub fn find_server(plugin_id: &str, server: &str) -> Result<(McpServerConfig, PluginMcpServer), String> {
     let (m, dir) = crate::plugins::installed_manifests()
         .into_iter()
         .find(|(m, _)| m.id == plugin_id)
         .ok_or_else(|| format!("plugin {plugin_id:?} is not installed"))?;
     let s = m.mcp_servers.iter().find(|s| s.id == server)
         .ok_or_else(|| format!("plugin {plugin_id} has no MCP server {server:?}"))?;
-    let a = s.actions.iter().find(|a| a.id == action)
-        .ok_or_else(|| format!("MCP server {server} has no action {action:?}"))?;
     if !consented(&dir, &read_consent(&dir), s) {
         return Err(format!("approve the {} server's launch command first", if s.label.is_empty() { &s.id } else { &s.label }));
     }
-    Ok((to_config(&m.id, &m.name, s, &dir), a.clone()))
+    Ok((to_config(&m.id, &m.name, s, &dir), s.clone()))
 }
 
 /// A loopback http(s) URL from a tool result: a top-level JSON `url` field,
@@ -414,6 +452,78 @@ pub fn action_url(text: &str) -> Option<String> {
 
 fn plain_text(v: &str, max: usize) -> bool {
     v.chars().count() <= max && !v.chars().any(char::is_control)
+}
+
+fn valid_color(v: &str) -> bool {
+    v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_option_value(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Is `v` an allowed value for this setting?
+fn setting_accepts(x: &PluginMcpSetting, v: &str) -> bool {
+    match x.kind.as_str() {
+        "color" => valid_color(v),
+        _ => x.options.iter().any(|o| o.value == v),
+    }
+}
+
+fn validate_settings(s: &PluginMcpServer) -> Result<(), String> {
+    if s.settings.is_empty() {
+        return Ok(());
+    }
+    if s.transport != "stdio" {
+        return Err("settings are passed as env, so only stdio servers can declare them".into());
+    }
+    if s.settings.len() > MAX_SETTINGS {
+        return Err(format!("at most {MAX_SETTINGS} settings"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for x in &s.settings {
+        let k = x.key.as_str();
+        if !valid_env_name(k) || forbidden_env(k) || looks_secret(k) {
+            return Err(format!("setting {k:?} is not allowed (UPPER_CASE env names; no PATH/HOME/loader or secret-like names)"));
+        }
+        if !seen.insert(k) || s.env.contains_key(k) || s.secrets.iter().any(|y| y.key == k) {
+            return Err(format!("setting {k:?} is declared twice or collides with env/secrets"));
+        }
+        if x.label.trim().is_empty() || !plain_text(&x.label, 60) {
+            return Err(format!("setting {k}: label must be 1-60 characters"));
+        }
+        if x.description.as_deref().is_some_and(|d| !plain_text(d, 200)) {
+            return Err(format!("setting {k}: description must be at most 200 characters"));
+        }
+        match x.kind.as_str() {
+            "select" => {
+                if x.options.is_empty() || x.options.len() > MAX_SETTING_OPTIONS {
+                    return Err(format!("setting {k}: a select needs 1-{MAX_SETTING_OPTIONS} options"));
+                }
+                let mut vals = std::collections::HashSet::new();
+                for o in &x.options {
+                    if !valid_option_value(&o.value) || !vals.insert(o.value.as_str()) {
+                        return Err(format!("setting {k}: option value {:?} must be unique, 1-40 letters, digits, . _ -", o.value));
+                    }
+                    if o.label.trim().is_empty() || !plain_text(&o.label, 40) {
+                        return Err(format!("setting {k}: option labels must be 1-40 characters"));
+                    }
+                }
+            }
+            "color" => {
+                if !x.options.is_empty() {
+                    return Err(format!("setting {k}: color settings take no options"));
+                }
+            }
+            other => return Err(format!("setting {k}: type {other:?} must be \"select\" or \"color\"")),
+        }
+        if let Some(d) = &x.default {
+            if !setting_accepts(x, d) {
+                return Err(format!("setting {k}: default {d:?} is not an allowed value"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_secrets(s: &PluginMcpServer) -> Result<(), String> {
@@ -484,7 +594,11 @@ pub fn read_secrets(plugin_id: &str) -> Secrets {
 }
 
 fn write_secrets_in(dir: &Path, plugin_id: &str, all: &Secrets) -> Result<(), String> {
-    let path = secrets_path_in(dir, plugin_id);
+    write_store_in(dir, plugin_id, "secrets", all)
+}
+
+fn write_store_in(dir: &Path, plugin_id: &str, kind: &str, all: &Secrets) -> Result<(), String> {
+    let path = dir.join(format!("{plugin_id}-mcp-{kind}.json"));
     let all: Secrets = all.iter().filter(|(_, m)| !m.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
     if all.is_empty() {
         return match std::fs::remove_file(&path) {
@@ -493,7 +607,7 @@ fn write_secrets_in(dir: &Path, plugin_id: &str, all: &Secrets) -> Result<(), St
         };
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".{plugin_id}-mcp-secrets.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{plugin_id}-mcp-{kind}.{}.tmp", std::process::id()));
     {
         use std::io::Write;
         let mut o = std::fs::OpenOptions::new();
@@ -546,7 +660,56 @@ pub fn clear_secrets_in(dir: &Path, plugin_id: &str, server: &str) -> Result<(),
 
 /// Uninstall: forget every secret of the plugin.
 pub fn remove_secrets_in(dir: &Path, plugin_id: &str) -> Result<(), String> {
-    write_secrets_in(dir, plugin_id, &Secrets::new())
+    write_secrets_in(dir, plugin_id, &Secrets::new())?;
+    write_store_in(dir, plugin_id, "settings", &Secrets::new())
+}
+
+// ---------- user settings (plain choices, shown back in Configure) ----------
+
+pub fn read_settings_in(dir: &Path, plugin_id: &str) -> Secrets {
+    std::fs::read(dir.join(format!("{plugin_id}-mcp-settings.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn read_settings(plugin_id: &str) -> Secrets {
+    secrets_dir().map(|d| read_settings_in(&d, plugin_id)).unwrap_or_default()
+}
+
+/// Update one server's settings: `""` resets a key to its default. Only
+/// declared keys and allowed values are accepted.
+pub fn set_settings_in(dir: &Path, plugin_id: &str, s: &PluginMcpServer, values: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let mut all = read_settings_in(dir, plugin_id);
+    let mine = all.entry(s.id.clone()).or_default();
+    for (k, v) in values {
+        let x = s.settings.iter().find(|x| &x.key == k).ok_or_else(|| format!("MCP server {} declares no setting {k:?}", s.id))?;
+        let v = v.as_str().ok_or_else(|| format!("setting {k}: value must be a string"))?.trim();
+        if v.is_empty() {
+            mine.remove(k);
+        } else if !setting_accepts(x, v) {
+            return Err(format!("setting {k}: {v:?} is not an allowed value"));
+        } else {
+            mine.insert(k.clone(), v.to_string());
+        }
+    }
+    write_store_in(dir, plugin_id, "settings", &all)
+}
+
+/// Declared settings with their current value (stored, else default).
+pub fn setting_status(s: &PluginMcpServer, stored: &Secrets) -> Vec<Value> {
+    let cur = setting_values(s, stored);
+    s.settings.iter().map(|x| json!({
+        "key": x.key, "label": x.label, "type": x.kind, "description": x.description,
+        "options": x.options, "default": x.default, "value": cur.get(&x.key),
+    })).collect()
+}
+
+/// Effective setting env for one server: stored values that are still
+/// allowed (an upgrade may drop an option), else the declared default.
+fn setting_values(s: &PluginMcpServer, stored: &Secrets) -> HashMap<String, String> {
+    let mine = stored.get(&s.id);
+    s.settings.iter().filter_map(|x| {
+        mine.and_then(|m| m.get(&x.key)).filter(|v| setting_accepts(x, v)).or(x.default.as_ref())
+            .map(|v| (x.key.clone(), v.clone()))
+    }).collect()
 }
 
 pub fn remove_secrets(plugin_id: &str) -> Result<(), String> {
@@ -605,7 +768,11 @@ pub fn secrets_for(cfg: &McpServerConfig) -> HashMap<String, String> {
     let stored = read_secrets(pid);
     m.mcp_servers.iter()
         .find(|s| server_id(pid, &s.id).eq_ignore_ascii_case(&cfg.id) && consented(&dir, &consent, s))
-        .map(|s| declared_values(s, &stored))
+        .map(|s| {
+            let mut v = declared_values(s, &stored);
+            v.extend(setting_values(s, &read_settings(pid)));
+            v
+        })
         .unwrap_or_default()
 }
 
@@ -708,6 +875,7 @@ pub fn describe(s: &PluginMcpServer, consent: &Consent, plugin_id: &str, plugin_
         "bundled": s.bundled(), "binaryAsset": launch.binary_asset, "binarySha256": launch.binary_sha256,
         "enabled": consented(plugin_dir, consent, s),
         "secretStatus": secret_status(s, &read_secrets(plugin_id)),
+        "settings": setting_status(s, &read_settings(plugin_id)),
         "actions": s.actions.iter().map(|a| json!({"id": a.id, "label": a.label, "description": a.description, "open": a.open})).collect::<Vec<_>>(),
         "installed": if s.bundled() { launch.binary_sha256.is_some() }
             else { s.command.as_deref().is_none_or(|c| crate::plugin_harness::find_command(c).is_some()) },
@@ -979,6 +1147,72 @@ mod tests {
         assert!(validate("demo", &[h]).unwrap_err().contains("stdio"));
         // unknown secret fields are refused
         assert!(serde_json::from_value::<PluginMcpServer>(json!({"id": "a", "type": "stdio", "command": "x", "secrets": [{"key": "A", "label": "x", "value": "baked"}]})).is_err());
+    }
+
+    fn tinted(settings: Value) -> PluginMcpServer {
+        srv(json!({"id": "studio", "type": "stdio", "command": "studio-mcp", "env": {"STUDIO_MODE": "x"},
+                   "secrets": [{"key": "STUDIO_KEY", "label": "k"}], "settings": settings}))
+    }
+
+    #[test]
+    fn settings_validation() {
+        let theme = json!({"key": "STUDIO_THEME", "label": "Theme", "type": "select", "default": "dark",
+                           "options": [{"value": "dark", "label": "Dark"}, {"value": "light", "label": "Light"}]});
+        let tint = json!({"key": "STUDIO_ACCENT", "label": "Tint", "type": "color", "default": "#0b84f3"});
+        validate("demo", &[tinted(json!([theme.clone(), tint.clone()]))]).unwrap();
+        let opt = |v: &str| json!([{"value": v, "label": "x"}]);
+        let bad = [
+            json!([{"key": "STUDIO_THEME", "label": "x", "type": "text"}]),
+            json!([{"key": "STUDIO_THEME", "label": "x", "type": "select"}]),
+            json!([{"key": "STUDIO_THEME", "label": "x", "type": "select", "options": opt("a b")}]),
+            json!([{"key": "STUDIO_THEME", "label": "x", "type": "select", "options": opt("$(rm)")}]),
+            json!([{"key": "STUDIO_THEME", "label": "x", "type": "select", "options": opt("a"), "default": "b"}]),
+            json!([{"key": "STUDIO_ACCENT", "label": "x", "type": "color", "default": "red"}]),
+            json!([{"key": "STUDIO_ACCENT", "label": "x", "type": "color", "options": opt("a")}]),
+            json!([{"key": "PATH", "label": "x", "type": "color"}]),
+            json!([{"key": "STUDIO_TOKEN", "label": "x", "type": "color"}]),
+            json!([{"key": "STUDIO_MODE", "label": "collides with env", "type": "color"}]),
+            json!([{"key": "STUDIO_KEY", "label": "collides with secret", "type": "color"}]),
+            json!([tint.clone(), tint.clone()]),
+        ];
+        for b in bad {
+            assert!(validate("demo", &[tinted(b.clone())]).is_err(), "{b}");
+        }
+        let h = srv(json!({"id": "web", "type": "http", "url": "https://a.dev/mcp", "settings": [tint]}));
+        assert!(validate("demo", &[h]).unwrap_err().contains("stdio"));
+    }
+
+    #[test]
+    fn settings_store_only_allowed_values_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("vicuna-mcp-settings-{}-{}", std::process::id(), crate::plugins::now_ms()));
+        let s = tinted(json!([
+            {"key": "STUDIO_THEME", "label": "Theme", "type": "select", "default": "dark",
+             "options": [{"value": "dark", "label": "Dark"}, {"value": "light", "label": "Light"}]},
+            {"key": "STUDIO_ACCENT", "label": "Tint", "type": "color"}
+        ]));
+        let m = |v: Value| v.as_object().unwrap().clone();
+        // defaults before anything is stored; a color without default is unset
+        let v = setting_values(&s, &read_settings_in(&dir, "demo"));
+        assert_eq!((v.get("STUDIO_THEME").map(String::as_str), v.get("STUDIO_ACCENT")), (Some("dark"), None));
+        set_settings_in(&dir, "demo", &s, &m(json!({"STUDIO_THEME": "light", "STUDIO_ACCENT": "#D1242F"}))).unwrap();
+        for bad in [json!({"STUDIO_THEME": "neon"}), json!({"STUDIO_ACCENT": "#12345"}), json!({"STUDIO_ACCENT": "#1234567"}),
+                    json!({"OTHER": "x"}), json!({"STUDIO_THEME": 1})] {
+            assert!(set_settings_in(&dir, "demo", &s, &m(bad.clone())).is_err(), "{bad}");
+        }
+        let st = setting_status(&s, &read_settings_in(&dir, "demo"));
+        assert_eq!((st[0]["value"].as_str(), st[1]["value"].as_str()), (Some("light"), Some("#D1242F")));
+        assert_eq!(st[0]["options"][1]["label"].as_str(), Some("Light"));
+        // "" resets to the default; a stored value an upgrade no longer allows falls back too
+        set_settings_in(&dir, "demo", &s, &m(json!({"STUDIO_THEME": ""}))).unwrap();
+        assert_eq!(setting_values(&s, &read_settings_in(&dir, "demo"))["STUDIO_THEME"], "dark");
+        let mut narrowed = s.clone();
+        narrowed.settings[0].options.retain(|o| o.value == "dark");
+        set_settings_in(&dir, "demo", &s, &m(json!({"STUDIO_THEME": "light"}))).unwrap();
+        assert_eq!(setting_values(&narrowed, &read_settings_in(&dir, "demo"))["STUDIO_THEME"], "dark");
+        // uninstall forgets settings with the secrets
+        remove_secrets_in(&dir, "demo").unwrap();
+        assert!(!dir.join("demo-mcp-settings.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

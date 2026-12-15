@@ -862,12 +862,19 @@ async fn dispatch(
             }
             res
         }
-        "plugin_mcp_set_secrets" | "plugin_mcp_clear_secrets" => {
+        "plugin_mcp_set_secrets" | "plugin_mcp_clear_secrets" | "plugin_mcp_set_settings" => {
             let res = crate::plugins::action(cmd, &args).await;
             if res.is_ok() {
                 // the next connect/turn respawns the server with the new env
                 if let (Some(p), Some(srv)) = (args.get("id").and_then(|v| v.as_str()), args.get("server").and_then(|v| v.as_str())) {
                     let _ = st.mcp.disconnect(&crate::plugin_mcp::server_id(p, srv)).await;
+                    // settings take effect now: respawn so the server can apply
+                    // them (e.g. retheme a running studio) without waiting for a turn
+                    if cmd == "plugin_mcp_set_settings" {
+                        if let Ok((cfg, _)) = crate::plugin_mcp::find_server(p, srv) {
+                            let _ = st.mcp.connect(&cfg).await;
+                        }
+                    }
                 }
             }
             res
@@ -1717,6 +1724,7 @@ pub const API_ACTIONS: &[&str] = &[
     "plugin_mcp_revoke",
     "plugin_mcp_set_secrets",
     "plugin_mcp_clear_secrets",
+    "plugin_mcp_set_settings",
     "plugin_upgrade",
     "schedule_list",
     "schedule_put",

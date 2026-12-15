@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { actionNotice, findPluginServer, isPluginMcpServer, maskedSecret, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, safeHelpUrl, shortSha, secretsPayload, secretsState, type PluginMcpServer } from "../src/lib/pluginMcp.ts";
+import { settingsPayload, actionNotice, findPluginServer, isPluginMcpServer, maskedSecret, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, safeHelpUrl, shortSha, secretsPayload, secretsState, type PluginMcpServer } from "../src/lib/pluginMcp.ts";
 import { KIND_LABEL, filterCatalog, type CatalogEntry } from "../src/lib/pluginCatalog.ts";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -92,6 +92,15 @@ test("Keys buttons and secret actions are wired", () => {
     assert.ok(modal.includes(`"${c}"`), c);
     assert.ok(read("src-tauri/src/server/mod.rs").includes(`    "${c}",`), `${c} in API_ACTIONS`);
   }
+});
+
+test("settings controls are wired", () => {
+  const panel = read("src/lib/PluginsPanel.svelte");
+  assert.match(panel, /data-testid="plugin-mcp-setting-/);
+  assert.match(panel, /type="color"/);
+  assert.ok(panel.includes('"plugin_mcp_set_settings"'));
+  assert.ok(read("src-tauri/src/server/mod.rs").includes('    "plugin_mcp_set_settings",'), "in API_ACTIONS");
+  assert.deepEqual(settingsPayload("p", "s", "K", "#ffffff"), { id: "p", server: "s", settings: { K: "#ffffff" } });
 });
 
 test("bundled binaries: launch line, note and consent echo", () => {

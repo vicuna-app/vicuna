@@ -1537,6 +1537,16 @@ pub async fn action(cmd: &str, args: &Value) -> Result<Value, String> {
             let (m, i) = read_installed(&id).ok_or("plugin disappeared")?;
             Ok(entry(&m, &i))
         }
+        "plugin_mcp_set_settings" => {
+            let id = s("id")?;
+            let server = s("server")?;
+            let (m, _) = installed_manifest(&id).ok_or_else(|| format!("plugin {id} is not installed"))?;
+            let srv = m.mcp_servers.iter().find(|x| x.id == server).ok_or_else(|| format!("this plugin has no MCP server {server:?}"))?;
+            let values = args.get("settings").and_then(|v| v.as_object()).ok_or("missing settings")?;
+            crate::plugin_mcp::set_settings_in(&crate::plugin_mcp::secrets_dir()?, &id, srv, values)?;
+            let (m, i) = read_installed(&id).ok_or("plugin disappeared")?;
+            Ok(entry(&m, &i))
+        }
         "plugin_storage_get" | "plugin_storage_keys" | "plugin_storage_set" | "plugin_storage_remove" => {
             let key = args.get("key").and_then(|v| v.as_str());
             storage(cmd, &s("id")?, key, args.get("value"))

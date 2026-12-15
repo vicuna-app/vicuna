@@ -25,7 +25,25 @@ export type PluginMcpServer = {
   secretStatus?: PluginMcpSecretStatus[];
   /** Declared buttons (`actions`); each calls one of the server's tools. */
   actions?: PluginMcpAction[];
+  /** Declared settings (`select` / `color`) with their current value. */
+  settings?: PluginMcpSetting[];
 };
+
+export type PluginMcpSetting = {
+  key: string;
+  label: string;
+  type: "select" | "color";
+  description?: string | null;
+  options?: { value: string; label: string }[];
+  default?: string | null;
+  /** stored value, else the default (null when neither) */
+  value?: string | null;
+};
+
+/** `plugin_mcp_set_settings` args for one changed setting (`""` resets to the default). */
+export function settingsPayload(pluginId: string, serverId: string, key: string, value: string) {
+  return { id: pluginId, server: serverId, settings: { [key]: value } };
+}
 
 export type PluginMcpAction = { id: string; label: string; description?: string | null; open: boolean };
 
