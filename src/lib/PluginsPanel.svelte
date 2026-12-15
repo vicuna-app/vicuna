@@ -6,12 +6,14 @@
   import { invokeOrBridge } from "./bridge";
   import { installBlocked, type InstalledPlugin } from "./pluginTheme";
   import { accountSummary, commandLine, consentPayload, pendingConsent, type PluginHarness } from "./pluginHarness";
-  import { mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, secretsState, type PluginMcpServer } from "./pluginMcp";
+  import { actionNotice, type PluginMcpActionResult, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, secretsState, type PluginMcpServer } from "./pluginMcp";
   import PluginSecretsModal from "./PluginSecretsModal.svelte";
   import { newJobId, progressFraction, progressLabel, type InstallStatus } from "./installProgress";
   import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, KIND_LABEL, PAGE_SIZE, pageOf, safeImageUrl, sortCatalog, SORT_LABEL, type Catalog, type CatalogEntry, type CatalogSort } from "./pluginCatalog";
 
-  let { plugins, activeThemeKey, onChanged, onUseTheme, onOpenPanel, onHarnessesChanged, onMcpChanged }: {
+  let { plugins, activeThemeKey, onChanged, onUseTheme, onOpenPanel, onShowBrowser, onBrowserOpened, onHarnessesChanged, onMcpChanged }: {
+    onShowBrowser?: () => Promise<void>;
+    onBrowserOpened?: () => void;
     onHarnessesChanged?: () => void;
     onMcpChanged?: () => void;
     plugins: InstalledPlugin[];
@@ -108,6 +110,35 @@
     if (!mcpConsent) return;
     notice = `${mcpConsent.servers.map((s) => s.label).join(", ")} not added. Allow ${mcpConsent.servers.length === 1 ? "it" : "them"} later from Installed.`;
     mcpConsent = null;
+  }
+
+  /** A plugin MCP server's declared button: the server resolves tool + args
+   *  from the manifest; an `open` action's loopback URL goes to the Browser tab. */
+  async function runMcpAction(p: InstalledPlugin, s: PluginMcpServer, a: { id: string; label: string; open: boolean }) {
+    const key = `action:${p.id}/${s.id}/${a.id}`;
+    if (busy) return;
+    busy = key;
+    error = "";
+    notice = "";
+    try {
+      // the server opens the page in the shared browser, so it must be up first
+      if (a.open) await onShowBrowser?.();
+      const r = await invokeOrBridge<PluginMcpActionResult>("plugin_mcp_action", { id: p.id, server: s.id, action: a.id });
+      if (r.isError) {
+        error = `${a.label}: ${r.content}`;
+        return;
+      }
+      if (r.openError) {
+        error = `${a.label}: ${r.openUrl} is ready, but the Browser tab could not open it (${r.openError}).`;
+        return;
+      }
+      notice = actionNotice(a.label, r);
+      if (r.openUrl) onBrowserOpened?.();
+    } catch (e: any) {
+      error = `${a.label}: ${e?.message ?? String(e)}`;
+    } finally {
+      busy = null;
+    }
   }
 
   async function revokeMcp(p: InstalledPlugin, s: PluginMcpServer) {
@@ -541,6 +572,13 @@
               {#if m.enabled}<span class="pl-badge ok" title="Listed in the MCP dialog as {m.serverId}">Allowed</span>{:else}<span class="pl-badge">Not allowed</span>{/if}
               {#if !m.installed}<span class="pl-badge" title={m.installHint ?? ""}>{m.bundled ? "bundled binary missing" : `\`${m.command}\` not found`}</span>{/if}
               <span class="pl-spacer"></span>
+              {#if m.enabled}
+                {#each m.actions ?? [] as a (a.id)}
+                  <button class="pl-btn" data-testid="plugin-mcp-action-{p.id}-{m.id}-{a.id}" title={a.description ?? (a.open ? "Runs the action and opens the result in the Browser tab" : "")} disabled={!!busy} onclick={() => runMcpAction(p, m, a)}>
+                    {busy === `action:${p.id}/${m.id}/${a.id}` ? "…" : a.label}
+                  </button>
+                {/each}
+              {/if}
               {#if secretsState(m) !== "none"}
                 {@const ks = secretsState(m)}
                 <button class="pl-btn" data-testid="plugin-mcp-keys-{p.id}-{m.id}" title={ks === "missing" ? "A required key is not set" : ks === "ok" ? "All keys set" : "Some optional keys are not set"} onclick={() => (secretsFor = { pluginId: p.id, server: m })}>

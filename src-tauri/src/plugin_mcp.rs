@@ -74,7 +74,31 @@ pub struct PluginMcpServer {
     /// instead of `command`); installed as `bin/<file name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<String>,
+    /// Buttons on the plugin's row (e.g. "Start studio"): each calls one of
+    /// the server's own tools with fixed arguments. Vicuna resolves the tool
+    /// and args from the installed manifest, never from the UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PluginMcpAction>,
 }
+
+/// One button: call `tool` with `args`; with `open`, a loopback URL in the
+/// result (a JSON `url` field, or the first http(s) URL in the text) is
+/// opened in the Browser tab.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginMcpAction {
+    pub id: String,
+    pub label: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub open: bool,
+}
+
+impl Eq for PluginMcpAction {}
 
 /// One declared secret field (a key the user types in Configure).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -312,8 +336,80 @@ pub fn validate(plugin_id: &str, list: &[PluginMcpServer]) -> Result<(), String>
             other => return Err(e(format!("type {other:?} must be \"http\" or \"stdio\""))),
         }
         validate_secrets(s).map_err(e)?;
+        validate_actions(s).map_err(e)?;
     }
     Ok(())
+}
+
+const MAX_ACTIONS: usize = 6;
+const MAX_ACTION_ARGS: usize = 2048;
+
+fn validate_actions(s: &PluginMcpServer) -> Result<(), String> {
+    if s.actions.len() > MAX_ACTIONS {
+        return Err(format!("at most {MAX_ACTIONS} actions"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for a in &s.actions {
+        if !valid_id(&a.id) || !seen.insert(a.id.as_str()) {
+            return Err(format!("action {:?}: invalid or duplicate id (lowercase letters, digits, dashes)", a.id));
+        }
+        if a.label.trim().is_empty() || !plain_text(&a.label, 24) {
+            return Err(format!("action {}: label must be 1-24 characters", a.id));
+        }
+        if a.description.as_deref().is_some_and(|d| !plain_text(d, 120)) {
+            return Err(format!("action {}: description must be at most 120 characters", a.id));
+        }
+        let tool_ok = !a.tool.is_empty() && a.tool.len() <= 64
+            && a.tool.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+        if !tool_ok {
+            return Err(format!("action {}: tool must be 1-64 letters, digits, _ - .", a.id));
+        }
+        if let Some(v) = &a.args {
+            if !v.is_object() || v.to_string().len() > MAX_ACTION_ARGS {
+                return Err(format!("action {}: args must be a JSON object of at most {MAX_ACTION_ARGS} bytes", a.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The consented server config and action for a button press, read from the
+/// installed manifest (the caller only names ids).
+pub fn find_action(plugin_id: &str, server: &str, action: &str) -> Result<(McpServerConfig, PluginMcpAction), String> {
+    let (m, dir) = crate::plugins::installed_manifests()
+        .into_iter()
+        .find(|(m, _)| m.id == plugin_id)
+        .ok_or_else(|| format!("plugin {plugin_id:?} is not installed"))?;
+    let s = m.mcp_servers.iter().find(|s| s.id == server)
+        .ok_or_else(|| format!("plugin {plugin_id} has no MCP server {server:?}"))?;
+    let a = s.actions.iter().find(|a| a.id == action)
+        .ok_or_else(|| format!("MCP server {server} has no action {action:?}"))?;
+    if !consented(&dir, &read_consent(&dir), s) {
+        return Err(format!("approve the {} server's launch command first", if s.label.is_empty() { &s.id } else { &s.label }));
+    }
+    Ok((to_config(&m.id, &m.name, s, &dir), a.clone()))
+}
+
+/// A loopback http(s) URL from a tool result: a top-level JSON `url` field,
+/// else the first URL token in the text. Anything off-machine is ignored, so
+/// a plugin can't use a button to send the Browser tab to the internet.
+pub fn action_url(text: &str) -> Option<String> {
+    let from_json = serde_json::from_str::<Value>(text.trim()).ok()
+        .and_then(|v| v.get("url").and_then(Value::as_str).map(str::to_string));
+    let candidates = from_json.into_iter().chain(
+        text.split(|c: char| c.is_whitespace() || "\"'<>()[]{},".contains(c))
+            .filter(|t| t.starts_with("http://") || t.starts_with("https://"))
+            .map(str::to_string),
+    );
+    for c in candidates {
+        if let Ok(u) = reqwest::Url::parse(&c) {
+            let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+            if loopback && matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none() {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn plain_text(v: &str, max: usize) -> bool {
@@ -612,6 +708,7 @@ pub fn describe(s: &PluginMcpServer, consent: &Consent, plugin_id: &str, plugin_
         "bundled": s.bundled(), "binaryAsset": launch.binary_asset, "binarySha256": launch.binary_sha256,
         "enabled": consented(plugin_dir, consent, s),
         "secretStatus": secret_status(s, &read_secrets(plugin_id)),
+        "actions": s.actions.iter().map(|a| json!({"id": a.id, "label": a.label, "description": a.description, "open": a.open})).collect::<Vec<_>>(),
         "installed": if s.bundled() { launch.binary_sha256.is_some() }
             else { s.command.as_deref().is_none_or(|c| crate::plugin_harness::find_command(c).is_some()) },
     })
@@ -932,5 +1029,38 @@ mod tests {
         assert_eq!((v["pluginId"].as_str(), v["pluginName"].as_str()), (Some("demo"), Some("Demo")));
         let s = to_config("demo", "Demo", &srv(json!({"id": "f", "type": "stdio", "command": "definitely-not-installed-xyz", "args": ["a"]})), Path::new("/nonexistent"));
         assert_eq!(s.command.unwrap(), vec!["definitely-not-installed-xyz".to_string(), "a".into()]);
+    }
+
+    #[test]
+    fn action_validation() {
+        let with = |acts: Value| srv(json!({"id": "s", "type": "stdio", "command": "x", "actions": acts}));
+        validate("demo", &[with(json!([
+            {"id": "start", "label": "Start & open", "tool": "studio_start", "args": {"project": "a"}, "open": true},
+            {"id": "stop", "label": "Stop", "tool": "studio_stop"}
+        ]))]).unwrap();
+        for bad in [
+            json!([{"id": "Start", "label": "x", "tool": "t"}]),
+            json!([{"id": "a", "label": "", "tool": "t"}]),
+            json!([{"id": "a", "label": "x".repeat(25), "tool": "t"}]),
+            json!([{"id": "a", "label": "x", "tool": "rm -rf"}]),
+            json!([{"id": "a", "label": "x", "tool": "t", "args": [1]}]),
+            json!([{"id": "a", "label": "x", "tool": "t", "args": {"k": "v".repeat(3000)}}]),
+            json!([{"id": "a", "label": "x", "tool": "t"}, {"id": "a", "label": "y", "tool": "t"}]),
+            json!((0..7).map(|i| json!({"id": format!("a{i}"), "label": "x", "tool": "t"})).collect::<Vec<_>>()),
+        ] {
+            assert!(validate("demo", &[with(bad.clone())]).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_value::<PluginMcpServer>(json!({"id": "s", "type": "stdio", "command": "x", "actions": [{"id": "a", "label": "x", "tool": "t", "shell": "ls"}]})).is_err());
+    }
+
+    #[test]
+    fn action_url_only_loopback() {
+        assert_eq!(action_url(r#"{"running": true, "url": "http://localhost:3123/Main"}"#).as_deref(), Some("http://localhost:3123/Main"));
+        assert_eq!(action_url("Studio up at http://127.0.0.1:3123/Main, enjoy").as_deref(), Some("http://127.0.0.1:3123/Main"));
+        assert_eq!(action_url(r#"{"url": "https://evil.example/x"} see http://localhost:9/"#).as_deref(), Some("http://localhost:9/"));
+        assert_eq!(action_url("https://evil.example/x"), None);
+        assert_eq!(action_url("http://user:pw@localhost:1/"), None);
+        assert_eq!(action_url("file:///etc/passwd javascript:alert(1)"), None);
+        assert_eq!(action_url("stopped"), None);
     }
 }

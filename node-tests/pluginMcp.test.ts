@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { findPluginServer, isPluginMcpServer, maskedSecret, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, safeHelpUrl, shortSha, secretsPayload, secretsState, type PluginMcpServer } from "../src/lib/pluginMcp.ts";
+import { actionNotice, findPluginServer, isPluginMcpServer, maskedSecret, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, safeHelpUrl, shortSha, secretsPayload, secretsState, type PluginMcpServer } from "../src/lib/pluginMcp.ts";
 import { KIND_LABEL, filterCatalog, type CatalogEntry } from "../src/lib/pluginCatalog.ts";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -114,4 +114,15 @@ test("bundled binaries: launch line, note and consent echo", () => {
   assert.equal(mcpLaunchLine(c), "IMG_MODE=fast files-mcp --stdio");
   assert.equal(mcpStdioNote(c), "Found `files-mcp` on this server's PATH.");
   assert.equal("binaryAsset" in mcpConsentPayload("demo", [c]).servers[0], false);
+});
+
+test("plugin MCP actions: notices, and the panel only offers them once allowed", () => {
+  assert.equal(actionNotice("Start", { content: "{}", isError: false, openUrl: "http://localhost:3123/Main" }), "Start: opened http://localhost:3123/Main in the Browser tab.");
+  assert.equal(actionNotice("Stop", { content: "stopped", isError: false, openUrl: null }), "Stop: stopped");
+  assert.equal(actionNotice("Stop", { content: "  ", isError: false, openUrl: null }), "Stop: done");
+  assert.ok(actionNotice("Status", { content: "x".repeat(400), isError: false, openUrl: null }).length < 180);
+  const panel = read("src/lib/PluginsPanel.svelte");
+  // buttons sit inside the m.enabled guard and send ids only (tool/args come from the manifest)
+  assert.match(panel, /\{#if m\.enabled\}\s*\{#each m\.actions/);
+  assert.match(panel, /"plugin_mcp_action", \{ id: p\.id, server: s\.id, action: a\.id \}/);
 });
