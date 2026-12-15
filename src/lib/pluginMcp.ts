@@ -23,7 +23,21 @@ export type PluginMcpServer = {
   installed: boolean;
   /** Declared secrets with masked status (values never reach the window). */
   secretStatus?: PluginMcpSecretStatus[];
+  /** Declared buttons (`actions`); each calls one of the server's tools. */
+  actions?: PluginMcpAction[];
 };
+
+export type PluginMcpAction = { id: string; label: string; description?: string | null; open: boolean };
+
+/** `plugin_mcp_action` result: the tool's text, and a loopback URL to open when the action asks. */
+export type PluginMcpActionResult = { content: string; isError: boolean; openUrl: string | null; openError?: string | null };
+
+/** One-line notice for a finished action (tool text trimmed to a readable size). */
+export function actionNotice(label: string, r: PluginMcpActionResult): string {
+  const text = r.content.replace(/\s+/g, " ").trim();
+  const short = text.length > 160 ? `${text.slice(0, 157)}…` : text;
+  return r.openUrl ? `${label}: opened ${r.openUrl} in the Browser tab.` : `${label}: ${short || "done"}`;
+}
 
 export type PluginMcpSecretStatus = {
   key: string;

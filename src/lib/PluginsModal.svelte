@@ -11,6 +11,8 @@
     onMcpChanged,
     onUseTheme,
     onOpenPanel,
+    onShowBrowser,
+    onBrowserOpened,
     onClose
   }: {
     plugins: InstalledPlugin[];
@@ -20,6 +22,8 @@
     onMcpChanged?: () => void;
     onUseTheme: (pluginId: string, themeId: string) => void;
     onOpenPanel: (key: string) => void;
+    onShowBrowser?: () => Promise<void>;
+    onBrowserOpened?: () => void;
     onClose: () => void;
   } = $props();
 </script>
@@ -40,7 +44,7 @@
 >
   <button class="modal-x" data-testid="close-plugins-btn" aria-label="Close plugins" onclick={onClose}>×</button>
   <p class="confirm-text">Plugins</p>
-  <PluginsPanel {plugins} {activeThemeKey} {onChanged} {onHarnessesChanged} {onMcpChanged} {onUseTheme} {onOpenPanel} />
+  <PluginsPanel {plugins} {activeThemeKey} {onChanged} {onHarnessesChanged} {onMcpChanged} {onUseTheme} {onOpenPanel} {onShowBrowser} {onBrowserOpened} />
 </div>
 
 <style>

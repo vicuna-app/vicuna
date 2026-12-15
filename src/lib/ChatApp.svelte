@@ -5853,6 +5853,23 @@
     get activeSideTab() { return activeSideTab; }
   });
 
+  /** A plugin action is about to open a page in the shared browser: show the
+   *  Browser tab (switching a fresh start to Work, where the side panel
+   *  lives) and make sure the daemon is up before the server opens the tab. */
+  async function showPluginBrowser() {
+    if (composerMode !== "work" && (!activeChat || activeMsgCount === 0)) {
+      pendingMode = "work";
+      writeLastMode(localStorage, "work");
+      if (activeChat) {
+        activeChat.mode = "work";
+        activeChat.workspace = pendingWorkspace || null;
+      }
+    }
+    openSideBrowser();
+    explorerOpen = true;
+    await browser.ensureBrowserDaemon();
+  }
+
   /** side-panel tabs: focus the Browser view, creating it if closed */
   function openSideBrowser() {
     newTabMenu = false;
@@ -10240,6 +10257,8 @@
     onMcpChanged={() => void mcp.loadMcpServers()}
     onUseTheme={usePluginTheme}
     onOpenPanel={(k) => { pluginsOpen = false; openSidePanel(k); }}
+    onShowBrowser={showPluginBrowser}
+    onBrowserOpened={() => (pluginsOpen = false)}
     onClose={() => (pluginsOpen = false)}
   />
 {/if}

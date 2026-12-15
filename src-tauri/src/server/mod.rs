@@ -1046,6 +1046,25 @@ async fn dispatch(
             Ok(serde_json::Value::Null)
         }
         "mcp_list_tools" => Ok(serde_json::json!(st.mcp.list_tools(&s("id")?).await?)),
+        // A plugin's declared button: tool + args come from the installed
+        // manifest (consent required). Reuses a live connection; connecting
+        // again would kill the child another caller is using.
+        "plugin_mcp_action" => {
+            let (cfg, act) = crate::plugin_mcp::find_action(&s("id")?, &s("server")?, &s("action")?)?;
+            if !st.mcp.connected_ids().await.contains(&cfg.id) {
+                st.mcp.connect(&cfg).await?;
+            }
+            let res = st.mcp.call_tool(&cfg.id, &act.tool, act.args.clone().unwrap_or_else(|| serde_json::json!({}))).await?;
+            let open = (act.open && !res.is_error).then(|| crate::plugin_mcp::action_url(&res.content)).flatten();
+            // Opened server-side in the shared `lb` (new tab, never clobbering
+            // the user's page): web clients can't POST to lb across origins,
+            // and on a remote server its loopback isn't theirs anyway.
+            let open_error = match &open {
+                Some(url) => crate::browser::open_sign_in_tab(test_resource_dir().as_deref(), url).await.err(),
+                None => None,
+            };
+            Ok(serde_json::json!({ "content": res.content, "isError": res.is_error, "openUrl": open, "openError": open_error }))
+        }
         "mcp_call_tool" => {
             let call_args = args.get("args").cloned().unwrap_or_default();
             Ok(serde_json::json!(
@@ -1661,6 +1680,7 @@ pub const API_ACTIONS: &[&str] = &[
     "mcp_list_servers",
     "mcp_set_defaults",
     "mcp_list_tools",
+    "plugin_mcp_action",
     "mcp_login_present",
     "mcp_save_server",
     "mcp_signin",
