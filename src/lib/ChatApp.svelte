@@ -2007,6 +2007,7 @@
   let accountRemoveArmed = $state<string | null>(null);
   let accountSignInFor = $state<WorkAccountInfo | null>(null);
   let accountSignInCopied = $state(false);
+  let accountSignInChecking = $state(false);
   async function addWorkAccountRow() {
     const engine = accountAddFor;
     const label = accountAddName.trim();
@@ -2090,15 +2091,28 @@
     }
   }
   async function checkWorkAccountSignIn() {
+    // Fetch directly: refreshWorkEngine() silently skips while a pick runs or
+    // when another refresh overtakes it, which made this button look dead.
     const want = accountSignInFor?.engine;
-    await refreshWorkEngine();
-    const row = workEngineInfo?.engines?.find((e) => e.id === want);
-    if (row?.account?.signedIn) {
-      accountSignInFor = null;
-      accountError = null;
-      void pickWorkEngine(row.id);
-    } else {
-      accountError = "Not signed in yet: finish the sign-in in the terminal, then try again.";
+    if (!want || accountSignInChecking) return;
+    accountSignInChecking = true;
+    accountError = null;
+    try {
+      const prev = workEngineInfo ? engineId(workEngineInfo) : null;
+      const next = await fetchWorkEngineInfo();
+      engineRefreshSeq++;
+      applyWorkEngine(next, prev);
+      const row = next.engines?.find((e) => e.id === want);
+      if (row?.account?.signedIn) {
+        accountSignInFor = null;
+        void pickWorkEngine(row.id);
+      } else {
+        accountError = "Not signed in yet: finish the sign-in in the terminal, then try again.";
+      }
+    } catch (e: any) {
+      accountError = `Could not check sign-in: ${typeof e === "string" ? e : (e?.message ?? String(e))}`;
+    } finally {
+      accountSignInChecking = false;
     }
   }
   async function loadWorkAccountSupport() {
@@ -9569,9 +9583,10 @@
                                   {/if}
                                 </button>
                               </div>
+                              {#if accountError}<div class="engine-acct-error" data-testid={`${base}-signin-error`}>{accountError}</div>{/if}
                               <div class="engine-signin-actions">
                                 {#if needsSignIn}
-                                  <button class="mini-btn" data-testid={`${base}-signin-check`} onclick={() => void checkWorkAccountSignIn()}>I've signed in</button>
+                                  <button class="mini-btn" data-testid={`${base}-signin-check`} disabled={accountSignInChecking} onclick={() => void checkWorkAccountSignIn()}>{accountSignInChecking ? "Checking…" : "I've signed in"}</button>
                                   <button class="mini-btn" data-testid={`${base}-signin-close`} onclick={() => (accountSignInFor = null)}>Later</button>
                                 {:else}
                                   <button class="mini-btn" data-testid={`${base}-signin-close`} onclick={() => (accountSignInFor = null)}>Close</button>
@@ -9587,7 +9602,7 @@
                             </form>
                           {/if}
                         {/each}
-                        {#if accountError}<div class="engine-acct-error" data-testid="work-account-error">{accountError}</div>{/if}
+                        {#if accountError && !accountSignInFor}<div class="engine-acct-error" data-testid="work-account-error">{accountError}</div>{/if}
                       </div>
                     {/if}
                   </div>

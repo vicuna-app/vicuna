@@ -27,6 +27,8 @@ use crate::opencode::home_dir;
 pub const ENGINE_PREFIX: &str = "agy@";
 /// Under the account's `.gemini/` (agy 1.5.14).
 const TOKEN_FILE: &str = "antigravity-cli/antigravity-oauth-token";
+/// Newer agy builds (seen on 1.5.31, Linux) write this name instead.
+const UNIFIED_TOKEN_FILE: &str = "antigravity-cli/antigravity-oauth-token-unified";
 const MAX_ACCOUNTS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -309,7 +311,9 @@ fn link_children(from: &Path, to: &Path, skip: &[&str]) {
 }
 
 pub fn signed_in_at(acct_home: &Path) -> bool {
-    if acct_home.join(".gemini").join(TOKEN_FILE).is_file() {
+    let gemini = acct_home.join(".gemini");
+    let has_token = |rel: &str| std::fs::metadata(gemini.join(rel)).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if has_token(TOKEN_FILE) || has_token(UNIFIED_TOKEN_FILE) {
         return true;
     }
     #[cfg(target_os = "macos")]
@@ -460,6 +464,11 @@ mod tests {
         // idempotent, and a signed-in account is detected
         prepare_home(&real, &acct).unwrap();
         std::fs::create_dir_all(acct.join(".gemini").join("antigravity-cli")).unwrap();
+        std::fs::write(acct.join(".gemini").join(UNIFIED_TOKEN_FILE), "").unwrap();
+        assert!(!signed_in_at(&acct), "an empty token file is not a login");
+        std::fs::write(acct.join(".gemini").join(UNIFIED_TOKEN_FILE), "t").unwrap();
+        assert!(signed_in_at(&acct), "newer agy's unified token file counts");
+        std::fs::remove_file(acct.join(".gemini").join(UNIFIED_TOKEN_FILE)).unwrap();
         std::fs::write(acct.join(".gemini").join(TOKEN_FILE), "t").unwrap();
         assert!(signed_in_at(&acct));
         assert!(sign_in_command_for(&acct).starts_with("HOME='") && sign_in_command_for(&acct).ends_with("' agy"));
