@@ -99,6 +99,35 @@ test("open and copy take only safe values and never fall through", async () => {
   assert.deepEqual(plain, { vicuna: 1, id: 4, result: false });
 });
 
+test("browse only sends the built-in browser to this host", async () => {
+  const { host } = fakeHost();
+  const browsed: string[] = [];
+  const withBrowser: PanelHost = { ...host, browse: (u) => (browsed.push(u), true) };
+  const ask = (params?: object) =>
+    handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 9, method: "browse", params })!, withBrowser);
+  assert.deepEqual(await ask({ url: "http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=scale" }), {
+    vicuna: 1,
+    id: 9,
+    result: true
+  });
+  assert.equal(browsed.length, 1);
+  for (const bad of [
+    "https://evil.example/x",
+    "http://192.168.1.4:6080/",
+    "http://user:pw@localhost:1/",
+    "javascript:alert(1)"
+  ]) {
+    assert.match((await ask({ url: bad })).error!, /url/, bad);
+  }
+  assert.equal(browsed.length, 1, "a rejected URL never reaches the host");
+  // an app that predates the method answers false instead of opening anything
+  const plain = await handlePanelRequest(
+    parsePanelRequest({ vicuna: 1, id: 10, method: "browse", params: { url: "http://localhost:9/" } })!,
+    host
+  );
+  assert.deepEqual(plain, { vicuna: 1, id: 10, result: false });
+});
+
 test("panel URLs only come from a well-formed server path", () => {  const pb = "/plugin-panel/scratchpad/0123abcd/";
   assert.equal(panelUrl("http://127.0.0.1:7421/", pb, "panel.html"), "http://127.0.0.1:7421/plugin-panel/scratchpad/0123abcd/panel.html");
   assert.equal(panelUrl(null, pb, "panel.html"), null);

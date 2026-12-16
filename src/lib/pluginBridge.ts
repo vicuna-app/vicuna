@@ -11,10 +11,12 @@
 //
 // Methods: getTheme, getContext, setTitle {title}, storage.get {key},
 // storage.set {key, value}, storage.remove {key}, storage.keys, open {url},
-// copy {text}. Nothing else exists in this version: no file access, commands,
-// network or agent control. `open` only opens absolute http(s) URLs in the
-// user's browser and `copy` only puts text on the clipboard — both are things
-// the panel could do itself if it were not sandboxed.
+// browse {url}, copy {text}. Nothing else exists in this version: no file
+// access, commands, network or agent control. `open` only opens absolute
+// http(s) URLs in the user's browser, `browse` only opens a loopback URL in
+// Vicuna's own Browser tab (so a page can't point it at the internet), and
+// `copy` only puts text on the clipboard — all things the panel could do
+// itself if it were not sandboxed.
 
 export const PANEL_METHODS = [
   "getTheme",
@@ -25,6 +27,7 @@ export const PANEL_METHODS = [
   "storage.remove",
   "storage.keys",
   "open",
+  "browse",
   "copy"
 ] as const;
 export type PanelMethod = (typeof PANEL_METHODS)[number];
@@ -41,6 +44,8 @@ export interface PanelHost {
   storage(cmd: "plugin_storage_get" | "plugin_storage_set" | "plugin_storage_remove" | "plugin_storage_keys", key?: string, value?: unknown): Promise<unknown>;
   /** Open an absolute http(s) URL in the user's browser; false when blocked. */
   open?(url: string): boolean | Promise<boolean>;
+  /** Open a loopback URL in Vicuna's own Browser tab; false when unavailable. */
+  browse?(url: string): boolean | Promise<boolean>;
   /** Copy text to the clipboard; false when the clipboard is unavailable. */
   copy?(text: string): boolean | Promise<boolean>;
 }
@@ -92,6 +97,15 @@ function url(params: Record<string, unknown>): string {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("url must be http(s)");
   if (parsed.username || parsed.password) throw new Error("url must not carry credentials");
+  return parsed.toString();
+}
+
+/** A loopback http(s) URL: the Browser tab runs on this host, so a panel may
+ *  only send it somewhere that stays here. */
+function loopbackUrl(params: Record<string, unknown>): string {
+  const parsed = new URL(url(params));
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (!["127.0.0.1", "localhost", "::1"].includes(host)) throw new Error("url must be loopback");
   return parsed.toString();
 }
 
@@ -150,6 +164,9 @@ export async function handlePanelRequest(req: PanelRequest, host: PanelHost): Pr
       }
       case "open":
         result = host.open ? await host.open(url(req.params)) : false;
+        break;
+      case "browse":
+        result = host.browse ? await host.browse(loopbackUrl(req.params)) : false;
         break;
       case "copy":
         result = host.copy ? await host.copy(textToCopy(req.params)) : false;

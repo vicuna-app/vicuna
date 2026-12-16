@@ -1125,6 +1125,15 @@ async fn dispatch(
             crate::open_installer(&s("path")?)?;
             Ok(serde_json::Value::Null)
         }
+        // a plugin panel's "open in Vicuna's browser": the shared Browser tab
+        // runs on this machine, so only a loopback URL is accepted — a panel
+        // can't use it to point the tab at the internet
+        "browser_open" => {
+            let url = crate::plugin_mcp::loopback_url(&s("url")?)
+                .ok_or_else(|| "browser_open needs a loopback http(s) url".to_string())?;
+            crate::browser::open_sign_in_tab(test_resource_dir().as_deref(), &url).await?;
+            Ok(serde_json::json!(true))
+        }
         // ----- registry fetch (no CORS in Rust) -----
         "browser_status" => {
             Ok(serde_json::json!(
@@ -1656,6 +1665,7 @@ pub const API_ACTIONS: &[&str] = &[
     "bridge_open_path",
     "browser_ensure_engine",
     "browser_mcp_command",
+    "browser_open",
     "browser_restart",
     "browser_start",
     "browser_status",

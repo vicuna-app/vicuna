@@ -431,6 +431,15 @@ pub fn find_server(plugin_id: &str, server: &str) -> Result<(McpServerConfig, Pl
 /// A loopback http(s) URL from a tool result: a top-level JSON `url` field,
 /// else the first URL token in the text. Anything off-machine is ignored, so
 /// a plugin can't use a button to send the Browser tab to the internet.
+/// A loopback http(s) URL, or None. The shared Browser tab runs on this
+/// machine, so it may only be sent to an address that stays here.
+pub fn loopback_url(raw: &str) -> Option<String> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    (loopback && matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none())
+        .then(|| u.to_string())
+}
+
 pub fn action_url(text: &str) -> Option<String> {
     let from_json = serde_json::from_str::<Value>(text.trim()).ok()
         .and_then(|v| v.get("url").and_then(Value::as_str).map(str::to_string));
@@ -439,15 +448,7 @@ pub fn action_url(text: &str) -> Option<String> {
             .filter(|t| t.starts_with("http://") || t.starts_with("https://"))
             .map(str::to_string),
     );
-    for c in candidates {
-        if let Ok(u) = reqwest::Url::parse(&c) {
-            let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-            if loopback && matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none() {
-                return Some(u.to_string());
-            }
-        }
-    }
-    None
+    candidates.into_iter().find_map(|c| loopback_url(&c))
 }
 
 fn plain_text(v: &str, max: usize) -> bool {
@@ -1285,6 +1286,16 @@ mod tests {
             assert!(validate("demo", &[with(bad.clone())]).is_err(), "{bad}");
         }
         assert!(serde_json::from_value::<PluginMcpServer>(json!({"id": "s", "type": "stdio", "command": "x", "actions": [{"id": "a", "label": "x", "tool": "t", "shell": "ls"}]})).is_err());
+    }
+
+    #[test]
+    fn loopback_url_is_strict() {
+        assert_eq!(loopback_url("http://127.0.0.1:6080/vnc.html?autoconnect=1").as_deref(), Some("http://127.0.0.1:6080/vnc.html?autoconnect=1"));
+        assert_eq!(loopback_url("  http://localhost:9/  ").as_deref(), Some("http://localhost:9/"));
+        assert_eq!(loopback_url("http://[::1]:6080/"), Some("http://[::1]:6080/".to_string()));
+        for bad in ["https://evil.example/x", "http://user:pw@localhost:1/", "http://192.168.1.4:6080/", "file:///etc/passwd", "javascript:alert(1)", "", "localhost:6080"] {
+            assert_eq!(loopback_url(bad), None, "{bad}");
+        }
     }
 
     #[test]
