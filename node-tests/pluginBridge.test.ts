@@ -143,6 +143,20 @@ test("action only names ids and goes through the host", async () => {
   assert.ok(old.error);
 });
 
+test("settings.* only pass a server id, a setting name and a short string", async () => {
+  const { host } = fakeHost();
+  const sets: string[] = [];
+  const h: PanelHost = { ...host, settingsGet: async (s) => [{ key: "THEME", value: s }], settingsSet: async (s, k, v) => (sets.push(`${s}:${k}=${v}`), []) };
+  const ask = (id: number, method: string, params: unknown) => handlePanelRequest(parsePanelRequest({ vicuna: 1, id, method, params })!, h);
+  assert.deepEqual(await ask(1, "settings.get", { server: "studio" }), { vicuna: 1, id: 1, result: [{ key: "THEME", value: "studio" }] });
+  assert.deepEqual((await ask(2, "settings.set", { server: "studio", key: "REMOTION_STUDIO_ACCENT", value: "#d1242f" })).result, []);
+  for (const params of [{ server: "studio", key: "a b", value: "x" }, { server: "studio", key: "K", value: 1 }, { server: "studio", key: "K", value: "x".repeat(300) }, { server: "../s", key: "K", value: "x" }]) {
+    assert.ok((await ask(3, "settings.set", params)).error, JSON.stringify(params));
+  }
+  assert.deepEqual(sets, ["studio:REMOTION_STUDIO_ACCENT=#d1242f"]);
+  assert.ok((await handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 4, method: "settings.get", params: { server: "studio" } })!, host)).error);
+});
+
 test("panel URLs only come from a well-formed server path", () => {  const pb = "/plugin-panel/scratchpad/0123abcd/";
   assert.equal(panelUrl("http://127.0.0.1:7421/", pb, "panel.html"), "http://127.0.0.1:7421/plugin-panel/scratchpad/0123abcd/panel.html");
   assert.equal(panelUrl(null, pb, "panel.html"), null);

@@ -11,14 +11,17 @@
 //
 // Methods: getTheme, getContext, setTitle {title}, storage.get {key},
 // storage.set {key, value}, storage.remove {key}, storage.keys, open {url},
-// browse {url}, copy {text}, action {server, action}. Nothing else exists in this version: no file
+// browse {url}, copy {text}, action {server, action}, settings.get {server},
+// settings.set {server, key, value}. Nothing else exists in this version: no file
 // access, commands, network or agent control. `open` only opens absolute
 // http(s) URLs in the user's browser, `browse` only opens a loopback URL in
 // Vicuna's own Browser tab (so a page can't point it at the internet), and
 // `copy` only puts text on the clipboard — all things the panel could do
 // itself if it were not sandboxed. `action` presses one of the plugin's OWN
 // declared MCP buttons (manifest `actions`, consent required), the same thing
-// its Settings card does; the plugin id comes from the frame.
+// its Settings card does; the plugin id comes from the frame. `settings.*`
+// read and change the plugin's own declared server settings (select/color),
+// validated against the manifest by the app exactly as in Configure.
 
 export const PANEL_METHODS = [
   "getTheme",
@@ -31,7 +34,9 @@ export const PANEL_METHODS = [
   "open",
   "browse",
   "copy",
-  "action"
+  "action",
+  "settings.get",
+  "settings.set"
 ] as const;
 export type PanelMethod = (typeof PANEL_METHODS)[number];
 
@@ -53,6 +58,10 @@ export interface PanelHost {
   copy?(text: string): boolean | Promise<boolean>;
   /** Run one of this plugin's declared MCP actions; its result. */
   action?(server: string, action: string): Promise<unknown>;
+  /** This plugin's declared settings for one server, with current values. */
+  settingsGet?(server: string): Promise<unknown>;
+  /** Change one setting (`""` resets to the default); the updated settings. */
+  settingsSet?(server: string, key: string, value: string): Promise<unknown>;
 }
 
 const MAX_KEY = 128;
@@ -121,6 +130,9 @@ function ident(params: Record<string, unknown>, name: string): string {
   return v;
 }
 
+const SETTING_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const MAX_SETTING = 256;
+
 function textToCopy(params: Record<string, unknown>): string {
   const t = params.text;
   if (typeof t !== "string" || !t) throw new Error("text must be a non-empty string");
@@ -188,6 +200,21 @@ export async function handlePanelRequest(req: PanelRequest, host: PanelHost): Pr
         const action = ident(req.params, "action");
         if (!host.action) throw new Error("this Vicuna build cannot run plugin actions from a panel");
         result = await host.action(server, action);
+        break;
+      }
+      case "settings.get": {
+        const server = ident(req.params, "server");
+        if (!host.settingsGet) throw new Error("this Vicuna build cannot read plugin settings from a panel");
+        result = await host.settingsGet(server);
+        break;
+      }
+      case "settings.set": {
+        const server = ident(req.params, "server");
+        const k = req.params.key, v = req.params.value;
+        if (typeof k !== "string" || !SETTING_KEY_RE.test(k)) throw new Error("key must be a setting name");
+        if (typeof v !== "string" || v.length > MAX_SETTING) throw new Error(`value must be a string of at most ${MAX_SETTING} characters`);
+        if (!host.settingsSet) throw new Error("this Vicuna build cannot change plugin settings from a panel");
+        result = await host.settingsSet(server, k, v);
         break;
       }
     }
