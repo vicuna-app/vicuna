@@ -6171,8 +6171,24 @@
     if (escTimer) clearTimeout(escTimer);
     escTimer = null;
     escArmed = false;
-    stop();
+    hardStop();
     return true;
+  }
+
+  /** double-Esc: a hard stop that never waits. The backend still gets the
+   *  normal stop, but the window settles the session right away instead of
+   *  waiting for the engine's `done` (a stuck engine can take its whole
+   *  cancel grace) or the reconcile timers. A late `done` is dropped by the
+   *  turn guard, so it can't settle twice. */
+  function hardStop() {
+    const id = activeId;
+    parkComposerFocus();
+    if (id == null) return;
+    stopSession(id);
+    workForceSettle.get(id)?.();
+    unmarkStreaming(id);
+    unmarkCompacting(id);
+    if (liveHintIds.includes(id)) liveHintIds = liveHintIds.filter((x) => x !== id);
   }
 
   /** user answered a live ask card: resolve the blocked tool call (the work
@@ -7246,7 +7262,9 @@
       if (!unloading) clearPendingStreamFor(chat.id);
       // server mode: the server wrote the whole turn (and its final copy is
       // in before this terminal event was released); adopt it
-      if (serverPersist && !unloading) await refreshServerChat(chat.id);
+      // bounded: a slow or unreachable server must not keep a stopped
+      // session looking busy (double-Esc promises a hard stop)
+      if (serverPersist && !unloading) await Promise.race([refreshServerChat(chat.id), new Promise((r) => setTimeout(r, stopped ? 1500 : 10000))]);
       save();
       if (escTimer) {
         clearTimeout(escTimer);
@@ -7968,7 +7986,7 @@
         return;
       }
       if (settingsOpen || pluginsOpen || skillsOpen || palette.gotoOpen || lightboxSrc || editingIndex != null || renamingId || pendingDeleteId || modelOpen || codeEditorPath) return;
-      if (!activeWorkRunning) return;
+      if (!busy) return;
       if (onEscape()) e.preventDefault();
     };
     window.addEventListener("keydown", h);
