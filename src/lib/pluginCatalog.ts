@@ -13,6 +13,8 @@ export type CatalogEntry = {
   icon?: string;
   screenshot?: string;
   tags: string[];
+  /** OSes the plugin ships binaries for; absent or empty means every host. */
+  platforms?: Platform[];
   minVicuna?: string;
   /** installed version, or null */
   installed: string | null;
@@ -24,7 +26,8 @@ export type CatalogEntry = {
   updatedAt?: string;
   addedAt?: string;
 };
-export type Catalog = { url: string; plugins: CatalogEntry[]; skipped: number; ageSecs: number; vicunaVersion: string };
+export type Platform = "linux" | "macos" | "windows";
+export type Catalog = { url: string; plugins: CatalogEntry[]; skipped: number; ageSecs: number; platform: string; vicunaVersion: string };
 
 /** Same rule as the server's `valid_image_url`: https on GitHub only. */
 export function safeImageUrl(u: unknown): string | null {
@@ -40,6 +43,13 @@ export function filterCatalog(list: CatalogEntry[], query: string): CatalogEntry
     const hay = [e.name, e.description, e.author, e.id, e.source, ...(e.tags ?? []), ...(e.kinds ?? [])].join(" ").toLowerCase();
     return words.every((w) => hay.includes(w));
   });
+}
+
+/** Does this plugin run on the host behind `platform` (`os-arch`, e.g. `linux-x86_64`)?
+ *  Explore hides entries that ship binaries for other operating systems only. */
+export function runsOnHost(e: CatalogEntry, platform: string): boolean {
+  if (!e.platforms?.length) return true;
+  return e.platforms.includes(platform.split("-")[0] as Platform);
 }
 
 export type CardAction = "install" | "upgrade" | "conflict" | "incompatible";

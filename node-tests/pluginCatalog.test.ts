@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, pageOf, safeImageUrl, sortCatalog, type CatalogEntry } from "../src/lib/pluginCatalog.ts";
+import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, pageOf, runsOnHost, safeImageUrl, sortCatalog, type CatalogEntry } from "../src/lib/pluginCatalog.ts";
 
 const entry = (over: Partial<CatalogEntry> = {}): CatalogEntry => ({
   id: "lagoon", name: "Lagoon Themes", description: "Deep teal dark theme.", author: "anslwy", source: "vicuna-app/vicuna-theme-lagoon",
@@ -23,6 +23,14 @@ test("search matches every word across fields", () => {
   assert.deepEqual(filterCatalog(list, "panel notes").map((e) => e.id), ["scratchpad"]);
   assert.deepEqual(filterCatalog(list, "teal anslwy").map((e) => e.id), ["lagoon"]);
   assert.deepEqual(filterCatalog(list, "nothing"), []);
+});
+
+test("entries show only on the hosts they ship binaries for", () => {
+  assert.equal(runsOnHost(entry(), "linux-x86_64"), true);
+  assert.equal(runsOnHost(entry(), "macos-aarch64"), true);
+  assert.equal(runsOnHost(entry({ platforms: ["linux"] }), "linux-aarch64"), true);
+  assert.equal(runsOnHost(entry({ platforms: ["linux"] }), "macos-aarch64"), false);
+  assert.equal(runsOnHost(entry({ platforms: ["macos", "windows"] }), "linux-x86_64"), false);
 });
 
 test("card action", () => {
