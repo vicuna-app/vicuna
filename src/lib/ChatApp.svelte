@@ -2784,6 +2784,12 @@
       open: openPanelUrl,
       browse: openPanelUrlInBrowser,
       copy: copyPanelText,
+      // only this plugin's own manifest buttons; the server re-reads the manifest
+      action: async (server, action) => {
+        const r = await invokeOrBridge<{ openUrl?: string | null }>("plugin_mcp_action", { id: pluginId, server, action });
+        if (r?.openUrl) void showPluginBrowser();
+        return r;
+      },
       setTitle: (title) => {
         const fallback = pluginPanels.find((p) => p.key === panelKey)?.title ?? "Panel";
         const next = title ?? fallback;
