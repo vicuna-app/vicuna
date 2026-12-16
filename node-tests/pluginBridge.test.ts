@@ -128,6 +128,21 @@ test("browse only sends the built-in browser to this host", async () => {
   assert.deepEqual(plain, { vicuna: 1, id: 10, result: false });
 });
 
+test("action only names ids and goes through the host", async () => {
+  const { host } = fakeHost();
+  const calls: string[] = [];
+  const withAction: PanelHost = { ...host, action: async (s, a) => (calls.push(`${s}/${a}`), { content: "ok", isError: false, openUrl: null }) };
+  const ok = await handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 11, method: "action", params: { server: "studio", action: "stop" } })!, withAction);
+  assert.deepEqual(ok, { vicuna: 1, id: 11, result: { content: "ok", isError: false, openUrl: null } });
+  for (const params of [{ server: "../x", action: "stop" }, { server: "studio" }, { server: "studio", action: "Stop" }, { server: 1, action: "stop" }]) {
+    const r = await handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 12, method: "action", params })!, withAction);
+    assert.ok(r.error, JSON.stringify(params));
+  }
+  assert.deepEqual(calls, ["studio/stop"]);
+  const old = await handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 13, method: "action", params: { server: "studio", action: "stop" } })!, host);
+  assert.ok(old.error);
+});
+
 test("panel URLs only come from a well-formed server path", () => {  const pb = "/plugin-panel/scratchpad/0123abcd/";
   assert.equal(panelUrl("http://127.0.0.1:7421/", pb, "panel.html"), "http://127.0.0.1:7421/plugin-panel/scratchpad/0123abcd/panel.html");
   assert.equal(panelUrl(null, pb, "panel.html"), null);

@@ -11,12 +11,14 @@
 //
 // Methods: getTheme, getContext, setTitle {title}, storage.get {key},
 // storage.set {key, value}, storage.remove {key}, storage.keys, open {url},
-// browse {url}, copy {text}. Nothing else exists in this version: no file
+// browse {url}, copy {text}, action {server, action}. Nothing else exists in this version: no file
 // access, commands, network or agent control. `open` only opens absolute
 // http(s) URLs in the user's browser, `browse` only opens a loopback URL in
 // Vicuna's own Browser tab (so a page can't point it at the internet), and
 // `copy` only puts text on the clipboard — all things the panel could do
-// itself if it were not sandboxed.
+// itself if it were not sandboxed. `action` presses one of the plugin's OWN
+// declared MCP buttons (manifest `actions`, consent required), the same thing
+// its Settings card does; the plugin id comes from the frame.
 
 export const PANEL_METHODS = [
   "getTheme",
@@ -28,7 +30,8 @@ export const PANEL_METHODS = [
   "storage.keys",
   "open",
   "browse",
-  "copy"
+  "copy",
+  "action"
 ] as const;
 export type PanelMethod = (typeof PANEL_METHODS)[number];
 
@@ -48,6 +51,8 @@ export interface PanelHost {
   browse?(url: string): boolean | Promise<boolean>;
   /** Copy text to the clipboard; false when the clipboard is unavailable. */
   copy?(text: string): boolean | Promise<boolean>;
+  /** Run one of this plugin's declared MCP actions; its result. */
+  action?(server: string, action: string): Promise<unknown>;
 }
 
 const MAX_KEY = 128;
@@ -107,6 +112,13 @@ function loopbackUrl(params: Record<string, unknown>): string {
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
   if (!["127.0.0.1", "localhost", "::1"].includes(host)) throw new Error("url must be loopback");
   return parsed.toString();
+}
+
+const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+function ident(params: Record<string, unknown>, name: string): string {
+  const v = params[name];
+  if (typeof v !== "string" || !ID_RE.test(v)) throw new Error(`${name} must be an id`);
+  return v;
 }
 
 function textToCopy(params: Record<string, unknown>): string {
@@ -171,6 +183,13 @@ export async function handlePanelRequest(req: PanelRequest, host: PanelHost): Pr
       case "copy":
         result = host.copy ? await host.copy(textToCopy(req.params)) : false;
         break;
+      case "action": {
+        const server = ident(req.params, "server");
+        const action = ident(req.params, "action");
+        if (!host.action) throw new Error("this Vicuna build cannot run plugin actions from a panel");
+        result = await host.action(server, action);
+        break;
+      }
     }
     return { vicuna: 1, id: req.id, result: result ?? null };
   } catch (e: any) {
