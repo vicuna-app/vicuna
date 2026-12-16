@@ -9,7 +9,7 @@
   import { settingsPayload, actionNotice, type PluginMcpActionResult, mcpConsentPayload, mcpLaunchLine, mcpStdioNote, pendingMcpConsent, secretsState, type PluginMcpServer } from "./pluginMcp";
   import PluginSecretsModal from "./PluginSecretsModal.svelte";
   import { newJobId, progressFraction, progressLabel, type InstallStatus } from "./installProgress";
-  import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, KIND_LABEL, PAGE_SIZE, pageOf, safeImageUrl, sortCatalog, SORT_LABEL, type Catalog, type CatalogEntry, type CatalogSort } from "./pluginCatalog";
+  import { cardAction, filterCatalog, formatDownloads, githubRepoUrl, KIND_LABEL, PAGE_SIZE, pageOf, runsOnHost, safeImageUrl, sortCatalog, SORT_LABEL, type Catalog, type CatalogEntry, type CatalogSort } from "./pluginCatalog";
 
   let { plugins, activeThemeKey, onChanged, onUseTheme, onOpenPanel, onShowBrowser, onBrowserOpened, onHarnessesChanged, onMcpChanged }: {
     onShowBrowser?: () => Promise<void>;
@@ -275,7 +275,7 @@
   let query = $state("");
   let sort = $state<CatalogSort>("downloads");
   let page = $state(1);
-  const shown = $derived(catalog ? sortCatalog(filterCatalog(catalog.plugins, query), sort) : []);
+  const shown = $derived(catalog ? sortCatalog(filterCatalog(catalog.plugins.filter((e) => runsOnHost(e, catalog!.platform)), query), sort) : []);
   const paged = $derived(pageOf(shown, page));
   // a new search or order starts from the first page
   $effect(() => {

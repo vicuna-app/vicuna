@@ -1292,6 +1292,10 @@ pub struct CatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<String>,
     pub tags: Vec<String>,
+    /// OSes this plugin ships binaries for (`linux`, `macos`, `windows`);
+    /// empty means every host. Explore lists the entry only where it runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     #[serde(rename = "minVicuna", skip_serializing_if = "Option::is_none")]
     pub min_vicuna: Option<String>,
     /// Stats filled by the index repo's scheduled job (release-asset download
@@ -1375,6 +1379,20 @@ fn parse_entry(v: &Value) -> Result<CatalogEntry, String> {
         Value::Array(a) if a.len() <= 8 => a.iter().map(|t| clean_text(t, 24).filter(|t| !t.contains('\n'))).collect::<Option<Vec<_>>>().ok_or("invalid tag")?,
         _ => return Err("invalid tags".into()),
     };
+    let platforms = match &v["platforms"] {
+        Value::Null => vec![],
+        Value::Array(a) if a.len() <= 3 => {
+            let mut out: Vec<String> = Vec::new();
+            for p in a {
+                let p = p.as_str().filter(|p| matches!(*p, "linux" | "macos" | "windows")).ok_or("invalid platform")?;
+                if !out.iter().any(|x| x == p) {
+                    out.push(p.to_string());
+                }
+            }
+            out
+        }
+        _ => return Err("invalid platforms".into()),
+    };
     let min_vicuna = match &v["minVicuna"] {
         Value::Null => None,
         Value::String(s) if valid_semver(s) => Some(s.clone()),
@@ -1385,7 +1403,7 @@ fn parse_entry(v: &Value) -> Result<CatalogEntry, String> {
     }
     let downloads = v["downloads"].as_u64().filter(|n| *n < 1 << 53);
     let (updated_at, added_at) = (index_date(&v["updatedAt"]), index_date(&v["addedAt"]));
-    Ok(CatalogEntry { id, name, description, author, source: format!("{owner}/{repo}"), kinds, icon, screenshot, tags, min_vicuna, downloads, updated_at, added_at })
+    Ok(CatalogEntry { id, name, description, author, source: format!("{owner}/{repo}"), kinds, icon, screenshot, tags, platforms, min_vicuna, downloads, updated_at, added_at })
 }
 
 /// Parse a whole index: `{"version": 1, "plugins": [...]}`. Bad entries
@@ -1465,7 +1483,7 @@ pub async fn catalog(refresh: bool) -> Result<Value, String> {
         })
         .collect();
     let age = fetched_at.elapsed().as_secs();
-    Ok(json!({ "url": url, "plugins": rows, "skipped": skipped, "ageSecs": age, "vicunaVersion": this }))
+    Ok(json!({ "url": url, "plugins": rows, "skipped": skipped, "ageSecs": age, "platform": current_platform(), "vicunaVersion": this }))
 }
 
 /// Server API actions: `plugin_catalog {refresh?} | plugin_list | plugin_install {source} |
@@ -1995,6 +2013,23 @@ mod tests {
         }
         let j = serde_json::to_value(parse_entry(&base).unwrap()).unwrap();
         assert!(j.get("downloads").is_none() && j.get("updatedAt").is_none());
+    }
+
+    #[test]
+    fn index_entries_can_be_limited_to_platforms() {
+        let base = json!({"id": "x", "name": "X", "description": "d", "author": "a", "source": "me/x", "kinds": ["panel"]});
+        assert!(parse_entry(&base).unwrap().platforms.is_empty());
+        let mut v = base.clone();
+        v["platforms"] = json!(["linux", "linux", "macos"]);
+        assert_eq!(parse_entry(&v).unwrap().platforms, vec!["linux".to_string(), "macos".to_string()]);
+        for bad in [json!("linux"), json!(["linux", "beos"]), json!([1]), json!(["linux", "macos", "windows", "linux"])] {
+            let mut v = base.clone();
+            v["platforms"] = bad.clone();
+            assert!(parse_entry(&v).is_err(), "{bad}");
+        }
+        // an empty list serialises away: "all platforms" is the default
+        let j = serde_json::to_value(parse_entry(&base).unwrap()).unwrap();
+        assert!(j.get("platforms").is_none());
     }
 
     #[test]
