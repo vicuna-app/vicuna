@@ -59,8 +59,47 @@ test("requests are answered with the same id, errors as messages", async () => {
   assert.match((await ask("storage.set", { key: "big", value: "x".repeat(70_000) })).error!, /at most 64 KB/);
 });
 
-test("panel URLs only come from a well-formed server path", () => {
-  const pb = "/plugin-panel/scratchpad/0123abcd/";
+test("open and copy take only safe values and never fall through", async () => {
+  const { host } = fakeHost();
+  const opened: string[] = [];
+  const copied: string[] = [];
+  const withExtras: PanelHost = {
+    ...host,
+    open: (u) => (opened.push(u), true),
+    copy: (t) => (copied.push(t), true)
+  };
+  const ask = (method: string, params?: object) =>
+    handlePanelRequest(parsePanelRequest({ vicuna: 1, id: 3, method, params })!, withExtras);
+  assert.deepEqual(await ask("open", { url: "https://deck.ts.net:6080/vnc.html?autoconnect=1" }), {
+    vicuna: 1,
+    id: 3,
+    result: true
+  });
+  assert.deepEqual(opened, ["https://deck.ts.net:6080/vnc.html?autoconnect=1"]);
+  for (const bad of [
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "data:text/html,<b>hi",
+    "/relative",
+    "https://user:pw@host/",
+    "",
+    "x".repeat(2100)
+  ]) {
+    assert.match((await ask("open", { url: bad })).error!, /url/, JSON.stringify(bad));
+  }
+  assert.deepEqual(await ask("copy", { text: "s3cret" }), { vicuna: 1, id: 3, result: true });
+  assert.deepEqual(copied, ["s3cret"]);
+  assert.match((await ask("copy", { text: "" })).error!, /text must/);
+  assert.match((await ask("copy", { text: "y".repeat(9000) })).error!, /at most/);
+  // an app that predates these methods answers false instead of opening
+  const plain = await handlePanelRequest(
+    parsePanelRequest({ vicuna: 1, id: 4, method: "open", params: { url: "https://h/" } })!,
+    host
+  );
+  assert.deepEqual(plain, { vicuna: 1, id: 4, result: false });
+});
+
+test("panel URLs only come from a well-formed server path", () => {  const pb = "/plugin-panel/scratchpad/0123abcd/";
   assert.equal(panelUrl("http://127.0.0.1:7421/", pb, "panel.html"), "http://127.0.0.1:7421/plugin-panel/scratchpad/0123abcd/panel.html");
   assert.equal(panelUrl(null, pb, "panel.html"), null);
   assert.equal(panelUrl("http://h", "/plugin-panel/x/../../", "panel.html"), null);
