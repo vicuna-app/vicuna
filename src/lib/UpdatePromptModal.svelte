@@ -103,7 +103,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape') onRemindLater(); }} />
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); onRemindLater(); } }} />
 
 <div class="home-modal-shell">
 	<button class="home-modal-backdrop" aria-label="Dismiss update dialog" tabindex="-1" onclick={onClose}></button>

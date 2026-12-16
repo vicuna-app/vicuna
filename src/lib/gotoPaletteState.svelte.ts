@@ -202,8 +202,9 @@ export function createGotoPaletteState(deps: GotoPaletteDeps) {
     }
   }
   async function submitSearch() {
-    // a pasted link may still be resolving on the connected servers
-    if (remotePending) {
+    // only a pasted link with no row yet waits on the connected servers;
+    // anything already listed opens at once, mid-search included
+    if (remotePending && gotoIdHit && !gotoIdHit.chat && !remoteHits.some((h) => h.id === gotoIdHit.id)) {
       try {
         await remotePending;
       } catch {
