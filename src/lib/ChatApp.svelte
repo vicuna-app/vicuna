@@ -115,6 +115,7 @@
   } from "$lib/chatFormat";
   import { enabledSkillCount, listSkills, newSkillSelection, removeSkill, resolveSkills, saveSkill, saveSkillDefaults, skillSwitches, type SkillsEnabledMap, type SkillSummary } from "$lib/skills";
   import { parsePanelRequest, handlePanelRequest, panelUrl, THEME_VARS, type PanelHost, type PanelTheme, type PanelContext } from "$lib/pluginBridge";
+  import { settingsPayload } from "$lib/pluginMcp";
   import { allThemes, browserThemeParams, themeKey, themeProperties, themeAccent, selectedAccent, reconcileActive, readActiveTheme, resolveTerminalColors, writeActiveTheme, readAccentMuted, writeAccentMuted, safeColor, type ActivePluginTheme, type InstalledPlugin } from "$lib/pluginTheme";
   import { telegramConnLabel, telegramConnState, telegramConnTitle, type TelegramConnState, type TelegramStatusSnapshot } from "$lib/telegram";
   import { bridgeConnLabel, bridgeConnState, bridgeConnTitle, bridgeDisplayName, safeIconPath, type BridgeStatusSnapshot } from "$lib/bridgePlugin";
@@ -2789,6 +2790,17 @@
         const r = await invokeOrBridge<{ openUrl?: string | null }>("plugin_mcp_action", { id: pluginId, server, action });
         if (r?.openUrl) void showPluginBrowser();
         return r;
+      },
+      // the plugin's own declared settings only; the backend validates values
+      settingsGet: async (server) => {
+        const list = await invokeOrBridge<InstalledPlugin[]>("plugin_list", {});
+        const srv = list.find((p) => p.id === pluginId)?.mcpServers?.find((x) => x.id === server);
+        if (!srv) throw new Error(`no MCP server ${server}`);
+        return srv.settings ?? [];
+      },
+      settingsSet: async (server, key, value) => {
+        const p = await invokeOrBridge<InstalledPlugin>("plugin_mcp_set_settings", settingsPayload(pluginId, server, key, value));
+        return p.mcpServers?.find((x) => x.id === server)?.settings ?? [];
       },
       setTitle: (title) => {
         const fallback = pluginPanels.find((p) => p.key === panelKey)?.title ?? "Panel";
