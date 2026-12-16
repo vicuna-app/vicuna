@@ -48,7 +48,7 @@
   import { isAgentQuestion, toggleChoice, buildAskAnswer, laterAnswerMessage } from "$lib/askCard";
   import { workerDoneMessage, sessionListText, tailText, parseWorkerDone, demoteOtherLeads, sessionPermissions, type SessionRow } from "$lib/leadSessions";
   import { mcpWakeMessage, parseBgDoneMessage, parseMcpWakeMessage } from "$lib/backgroundRun";
-  import { SCHEDULE_KEY, SCHEDULE_OPEN_NOTE, SCHEDULE_SERVER_NOTE, scheduleDiff, resolveWakeTime, wakeMessage, schedulePresets, parseCustomTime, customTimeError, defaultCustomTime, dateInputValue, timeInputValue, formatWhen, formatClock, sortScheduled, dueItems, markMissed, parseScheduled, previewText, trayScheduleLines, scheduledCountLabel, type ScheduledItem } from "$lib/schedule";
+  import { SCHEDULE_KEY, SCHEDULE_OPEN_NOTE, SCHEDULE_SERVER_NOTE, scheduleDiff, resolveWakeTime, wakeMessage, schedulePresets, parseCustomTime, customTimeError, defaultCustomTime, dateInputValue, timeInputValue, formatWhen, formatClock, sortScheduled, dueItems, markMissed, parseScheduled, previewText, editScheduledItem, trayScheduleLines, scheduledCountLabel, type ScheduledItem } from "$lib/schedule";
   import { createTurnReplyRoute } from "$lib/turnReply";
   import { stopReconcileAction, STOP_RECONCILE_DELAYS_MS } from "$lib/stopReconcile";
   import { isPluginEngine, pluginHarnessName, pluginEngineIcon } from "$lib/pluginHarness";
@@ -942,7 +942,7 @@
     const ae = document.activeElement;
     if (
       ae instanceof HTMLButtonElement &&
-      ["send-btn", "stop-btn", "queue-btn"].includes(ae.dataset.testid ?? "")
+      ["send-btn", "stop-btn", "queue-btn", "scheduled-edit-save"].includes(ae.dataset.testid ?? "")
     ) {
       composerEl?.focus({ preventScroll: true });
     }
@@ -1194,10 +1194,126 @@
   function removeScheduled(id: string) {
     scheduled = scheduled.filter((x) => x.id !== id);
     persistScheduled();
+    // deleting (or delivering) the item being edited ends that edit
+    if (scheduledEdit?.id === id) exitScheduledEdit();
   }
   function scheduleTarget(it: ScheduledItem): string {
     const live = it.chatId ? chats.find((c) => c.id === it.chatId) : undefined;
     return live ? live.title : `New session in ${workspaceBase(it.workspace)}`;
+  }
+
+  // ---- editing a scheduled message in the composer ----
+  // "Edit" in the Scheduled list navigates to the item's session (home for a
+  // new-session item), loads its text + images into the composer and swaps
+  // the send ↑ for a ✓ tick (Enter ticks too). The edit is scoped to that
+  // session: leaving it (sidebar pick, New, back/forward, deep link) exits
+  // edit mode with the scheduled item unchanged and the composer's pre-edit
+  // contents restored from the stash. Ticking saves the text/images back to
+  // the scheduled item (time/workspace/target untouched) and also exits.
+  let scheduledEdit = $state<{ id: string; chatId: string | null } | null>(null);
+  let scheduledEditStash: { input: string; images: string[]; files: { id: number; name: string; size: number; file: File }[] } | null = null;
+  const scheduledEditItem = $derived(scheduled.find((x) => x.id === scheduledEdit?.id) ?? null);
+  const scheduledEditActive = $derived(scheduledEdit != null && scheduledEdit.chatId === activeId);
+
+  function exitScheduledEdit() {
+    if (!scheduledEdit) return;
+    scheduledEdit = null;
+    const stash = scheduledEditStash;
+    scheduledEditStash = null;
+    if (stash) {
+      input = stash.input;
+      attachImages = stash.images;
+      attachFiles = stash.files;
+    } else {
+      input = "";
+      attachImages = [];
+      attachFiles = [];
+    }
+    historyIndex = null;
+    historyDraft = "";
+    mention = null;
+    slash = null;
+    void tick().then(() => {
+      autosizeComposer();
+      syncBackdropScroll();
+    });
+  }
+
+  // leaving the edited session exits edit mode, whatever navigated away
+  $effect(() => {
+    const ed = scheduledEdit;
+    if (ed && ed.chatId !== activeId) exitScheduledEdit();
+  });
+
+  function startScheduledEdit(id: string) {
+    const item = scheduled.find((x) => x.id === id);
+    if (!item || blockedWhileLoading()) return;
+    scheduleListOpen = false;
+    scheduleMenuOpen = false;
+    scheduleCustom = null;
+    // stash the composer's own contents once, before the first edit loads in
+    if (!scheduledEdit) {
+      scheduledEditStash = { input, images: [...attachImages], files: [...attachFiles] };
+    }
+    const targetId = item.chatId && chats.some((c) => c.id === item.chatId) ? item.chatId : null;
+    editingIndex = null;
+    editDraft = "";
+    // set activeId + scheduledEdit synchronously so the exit effect above
+    // only ever sees the matching pair (never a nav away from the edit)
+    if (targetId !== activeId) {
+      dropActiveDraft(targetId);
+      activeId = targetId;
+    }
+    pendingMode = "work";
+    pendingWorkspace = item.workspace;
+    workspaceError = null;
+    workspaceEditing = false;
+    workspacePickerOpen = false;
+    workspaceDraft = "";
+    scheduledEdit = { id: item.id, chatId: targetId };
+    input = item.text;
+    attachImages = item.images ? [...item.images] : [];
+    attachFiles = [];
+    historyIndex = null;
+    historyDraft = "";
+    mention = null;
+    slash = null;
+    error = null;
+    isPinned = true;
+    void goto(targetId ? `/s/${targetId}` : "/");
+    void tick().then(() => {
+      autosizeComposer();
+      composerEl?.focus({ preventScroll: true });
+      syncBackdropScroll();
+    });
+    flashNotice(`Editing the scheduled message for ${formatWhen(item.at, Date.now())} — tick ✓ to save, or leave this session to cancel.`, 6000);
+  }
+
+  /** The composer's ✓ in edit mode: write text/images back to the scheduled
+   *  item (its time, workspace and target stay as they were) and exit. */
+  function saveScheduledEdit() {
+    if (!scheduledEditActive || !scheduledEdit) return;
+    const text = input.trim();
+    const images = attachImages.length ? [...attachImages] : undefined;
+    if (!text && !images) {
+      error = "A scheduled message needs text or an image — add one, or leave this session to cancel the edit.";
+      return;
+    }
+    if (attachFiles.length) {
+      error = "Scheduled messages can't carry attached files. Remove them, or cancel the edit.";
+      return;
+    }
+    const next = editScheduledItem(scheduled, scheduledEdit.id, { text, images });
+    if (!next) {
+      error = "That scheduled message is no longer in the list, so there is nothing to update.";
+      exitScheduledEdit();
+      return;
+    }
+    const item = scheduled.find((x) => x.id === scheduledEdit!.id);
+    scheduled = next;
+    persistScheduled();
+    exitScheduledEdit();
+    flashNotice(`Scheduled message updated${item ? ` for ${formatWhen(item.at, Date.now())}` : ""}.`);
   }
   function toggleScheduleMenu() {
     scheduleNow = Date.now();
@@ -1235,6 +1351,10 @@
   /** Schedule the composer's message for `at` instead of sending it now. */
   async function scheduleSend(at: number) {
     scheduleMenuOpen = false;
+    if (scheduledEditActive) {
+      flashNotice("You're editing a scheduled message — tick ✓ to save it instead.");
+      return;
+    }
     if (blockedWhileLoading()) return;
     const text = input.trim();
     const images = attachImages.length ? [...attachImages] : undefined;
@@ -1775,6 +1895,9 @@
   }
 
   function newChat() {
+    // New always leaves a scheduled-message edit (even a home-scoped one,
+    // whose activeId would not change): exits with the item unchanged
+    exitScheduledEdit();
     mcp.homeMcpEnabled = undefined;
     homeSkillsEnabled = undefined;
     homePermissions = undefined;
@@ -4607,6 +4730,11 @@
   }
 
   async function send() {
+    // in scheduled-edit mode the composer's send (button or Enter) is the ✓ tick
+    if (scheduledEditActive) {
+      saveScheduledEdit();
+      return;
+    }
     if (blockedWhileLoading() || blockedWhileOffline()) return;
     if (activeChat?.partial) {
       await ensureChatFull(activeChat);
@@ -9266,6 +9394,12 @@
           <button class="mini-btn" data-testid="opencode-recheck" onclick={() => void refreshWorkEngine()}>Check again</button>
         </div>
       {/if}
+      {#if scheduledEditActive}
+        <div class="opencode-missing sched-edit-banner" data-testid="scheduled-edit-banner" role="status">
+          <span>Editing scheduled message{scheduledEditItem ? ` for ${formatWhen(scheduledEditItem.at, scheduleNow)}` : ""} — tick ✓ to save; leaving this session cancels.</span>
+          <button class="mini-btn" data-testid="scheduled-edit-cancel" onclick={exitScheduledEdit}>Cancel edit</button>
+        </div>
+      {/if}
       <div
         class="composer {composerDropActive ? 'drop-active' : ''}"
         role="group"
@@ -9782,13 +9916,19 @@
             </div>
           {/if}
           {#if activeWorkRunning}
-            <div class="send-split">
-              <button class="send" data-testid="queue-btn" aria-label="Queue message" title="Queue for the next tool call" disabled={input.trim() === "" && attachImages.length === 0} onclick={send}>↑</button>
-              {@render scheduleCaret(input.trim() === "" && attachImages.length === 0)}
-            </div>
+            {#if scheduledEditActive}
+              <button class="send" data-testid="scheduled-edit-save" aria-label="Save scheduled message" title={scheduledEditItem ? `Save changes to the message scheduled for ${formatWhen(scheduledEditItem.at, scheduleNow)}` : "Save changes to the scheduled message"} disabled={input.trim() === "" && attachImages.length === 0} onclick={saveScheduledEdit}>✓</button>
+            {:else}
+              <div class="send-split">
+                <button class="send" data-testid="queue-btn" aria-label="Queue message" title="Queue for the next tool call" disabled={input.trim() === "" && attachImages.length === 0} onclick={send}>↑</button>
+                {@render scheduleCaret(input.trim() === "" && attachImages.length === 0)}
+              </div>
+            {/if}
             <button class="send streaming" data-testid="stop-btn" aria-label="Stop" title="Stop (Esc twice)" onclick={stop}>■</button>
           {:else if activeStreaming}
             <button class="send streaming" data-testid="stop-btn" aria-label="Stop" onclick={stop}>■</button>
+          {:else if scheduledEditActive}
+            <button class="send" data-testid="scheduled-edit-save" aria-label="Save scheduled message" title={scheduledEditItem ? `Save changes to the message scheduled for ${formatWhen(scheduledEditItem.at, scheduleNow)}` : "Save changes to the scheduled message"} disabled={input.trim() === "" && attachImages.length === 0} onclick={saveScheduledEdit}>✓</button>
           {:else if composerMode === "work"}
             <div class="send-split">
               <button class="send" data-testid="send-btn" aria-label="Send" title={workGate.blocked ? (workGate.reason ?? "") : undefined} disabled={(input.trim() === "" && attachImages.length === 0) || workGate.blocked} onclick={send}>↑</button>
@@ -10126,6 +10266,7 @@
   {serverPersist}
   {scheduleTarget}
   onDeliverScheduled={(id) => void deliverScheduled(id)}
+  onEditScheduled={(id) => startScheduledEdit(id)}
   onOpenCustom={(id) => openScheduleCustom(id)}
   onRemoveScheduled={removeScheduled}
   onConfirmCustom={() => void confirmScheduleCustom()}
@@ -10817,6 +10958,7 @@
   .engine-chip { display: inline-flex; align-items: center; flex: none; line-height: 1; transform: translateY(1px); }
   .opencode-missing { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--border-2); border-radius: 10px; color: var(--muted); font-size: 13px; }
   .opencode-missing span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+  .sched-edit-banner { border-color: var(--accent); color: var(--text-dim); }
   .compact-div { display: flex; align-items: center; gap: 12px; margin: 16px 0 10px; color: var(--muted-2); font-size: 12.5px; cursor: help; }
   .compact-div::before, .compact-div::after { content: ""; flex: 1; height: 1px; background: var(--border-2); }
   .compact-div > span { white-space: nowrap; }
