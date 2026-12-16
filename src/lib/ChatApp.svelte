@@ -2739,6 +2739,20 @@
     return tab != null;
   }
 
+  /** Open a loopback URL in Vicuna's own Browser tab. The tab is rendered by
+   *  the `lb` daemon on this host and streamed to the window, so a
+   *  `127.0.0.1` page stays reachable from a remote client (a real browser tab
+   *  on a phone would dial its own loopback instead). */
+  async function openPanelUrlInBrowser(target: string): Promise<boolean> {
+    try {
+      await showPluginBrowser();
+      await invokeOrBridge("browser_open", { url: target });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Clipboard for panels, same path as the app's own copy buttons. */
   async function copyPanelText(text: string): Promise<boolean> {
     try {
@@ -2768,6 +2782,7 @@
       theme: panelTheme,
       context: panelContext,
       open: openPanelUrl,
+      browse: openPanelUrlInBrowser,
       copy: copyPanelText,
       setTitle: (title) => {
         const fallback = pluginPanels.find((p) => p.key === panelKey)?.title ?? "Panel";
