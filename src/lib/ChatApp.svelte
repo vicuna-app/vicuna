@@ -154,6 +154,7 @@
   import type { Terminal as XTerm, ITheme as XTermTheme } from "xterm";
   import type { FitAddon as XFitAddon } from "@xterm/addon-fit";
   import { findMentions, renderMentions, renderUserMessage } from "$lib/mentions";
+  import { installEscFullscreenGuard } from "$lib/escFullscreenGuard";
   import { type StreamSel, textOffsetIn, nodeForOffset, copyText, copyTermSelection, CODE_CHECK_SVG, hasDroppedFiles, prefillAsk, revealCard, imageFileToDataUrl, pastedImageFiles, openExternal, openTokenPage, withBrowserTimeout, BROWSER_START_TIMEOUT_MS, BROWSER_START_TIMEOUT_MESSAGE, isMac, isWindows, validateWorkspace, canonicalWorkspace, ensureScratchWorkspace, clampExplorerWidth, EXPLORER_MIN_W, EXPLORER_DEFAULT_W } from "$lib/chatDom";
   import { loopbackPort, withOrigin, onServerHost } from "$lib/loopbackUrl";
   import { type PendingAsk, type LaterAsk, type ModelChoice, type RemoteHit, type SearchItem, type ChatTurnEvent, type ChatTurnOperation, BROWSE_CATS, SUGGESTIONS, WORK_SUGGESTIONS, SHOW_ARCHIVED_KEY, USAGE_CACHE_KEY, SERVER_SETUP_CMD, WARM_RECENT_COUNT, resolveAppUpdateReleaseNotes, openRouterUsageText, newMcpEnabled, scheduleTz } from "$lib/chatAppData";
@@ -5424,6 +5425,10 @@
 
   onMount(() => {
     void refreshSkills();
+  });
+  onMount(() => {
+    const done = installEscFullscreenGuard(isMac);
+    return () => void done.then((off) => off());
   });
 
   // backend connection health (connection.ts): banner + Reload while lost
