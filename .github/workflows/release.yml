@@ -547,7 +547,12 @@ jobs:
   # statically against musl (zero glibc version dependency, no WebKit/GTK or
   # OpenSSL) for both x86_64 and aarch64.
   build-cli:
-    needs: validate
+    # One macOS runner at a time, and a job queued for 15 minutes is killed.
+    # Queued next to build-macos, the macos-universal entry always died that
+    # way (its runner only frees after the ~14 min app build). Wait for the
+    # app build instead of racing it; the Linux entries lose nothing, they
+    # are two minutes and everything after this job already waits for macOS.
+    needs: [validate, build-macos]
     if: ${{ !cancelled() && needs.validate.result != 'failure' }}
     strategy:
       fail-fast: false
