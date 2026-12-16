@@ -10,10 +10,23 @@
 // App → panel:  { vicuna: 1, event: "theme" | "context", data }   (pushed on change)
 //
 // Methods: getTheme, getContext, setTitle {title}, storage.get {key},
-// storage.set {key, value}, storage.remove {key}, storage.keys. Nothing else
-// exists in this version: no file access, commands, network or agent control.
+// storage.set {key, value}, storage.remove {key}, storage.keys, open {url},
+// copy {text}. Nothing else exists in this version: no file access, commands,
+// network or agent control. `open` only opens absolute http(s) URLs in the
+// user's browser and `copy` only puts text on the clipboard — both are things
+// the panel could do itself if it were not sandboxed.
 
-export const PANEL_METHODS = ["getTheme", "getContext", "setTitle", "storage.get", "storage.set", "storage.remove", "storage.keys"] as const;
+export const PANEL_METHODS = [
+  "getTheme",
+  "getContext",
+  "setTitle",
+  "storage.get",
+  "storage.set",
+  "storage.remove",
+  "storage.keys",
+  "open",
+  "copy"
+] as const;
 export type PanelMethod = (typeof PANEL_METHODS)[number];
 
 export type PanelRequest = { id: string | number; method: PanelMethod; params: Record<string, unknown> };
@@ -26,11 +39,17 @@ export interface PanelHost {
   context(): PanelContext;
   setTitle?(title: string | null): void;
   storage(cmd: "plugin_storage_get" | "plugin_storage_set" | "plugin_storage_remove" | "plugin_storage_keys", key?: string, value?: unknown): Promise<unknown>;
+  /** Open an absolute http(s) URL in the user's browser; false when blocked. */
+  open?(url: string): boolean | Promise<boolean>;
+  /** Copy text to the clipboard; false when the clipboard is unavailable. */
+  copy?(text: string): boolean | Promise<boolean>;
 }
 
 const MAX_KEY = 128;
 const MAX_TITLE = 64;
 const MAX_VALUE = 64 * 1024;
+const MAX_URL = 2048;
+const MAX_COPY = 8192;
 
 /** CSS variables a panel gets in `getTheme` (enough to match the app). */
 export const THEME_VARS = [
@@ -57,6 +76,30 @@ function key(params: Record<string, unknown>): string {
     throw new Error(`key must be a string of 1-${MAX_KEY} characters`);
   }
   return k;
+}
+
+/** An absolute http(s) URL with no embedded credentials, or a thrown error. */
+function url(params: Record<string, unknown>): string {
+  const raw = params.url;
+  if (typeof raw !== "string" || !raw || raw.length > MAX_URL) {
+    throw new Error(`url must be a string of 1-${MAX_URL} characters`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("url must be absolute");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("url must be http(s)");
+  if (parsed.username || parsed.password) throw new Error("url must not carry credentials");
+  return parsed.toString();
+}
+
+function textToCopy(params: Record<string, unknown>): string {
+  const t = params.text;
+  if (typeof t !== "string" || !t) throw new Error("text must be a non-empty string");
+  if (t.length > MAX_COPY) throw new Error(`text is at most ${MAX_COPY} characters`);
+  return t;
 }
 
 /** Run one request against the host; the reply to post back to the panel. */
@@ -105,6 +148,12 @@ export async function handlePanelRequest(req: PanelRequest, host: PanelHost): Pr
         result = await host.storage("plugin_storage_set", k, value ?? null);
         break;
       }
+      case "open":
+        result = host.open ? await host.open(url(req.params)) : false;
+        break;
+      case "copy":
+        result = host.copy ? await host.copy(textToCopy(req.params)) : false;
+        break;
     }
     return { vicuna: 1, id: req.id, result: result ?? null };
   } catch (e: any) {

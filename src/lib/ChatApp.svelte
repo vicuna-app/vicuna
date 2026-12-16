@@ -2720,10 +2720,55 @@
     };
   }
 
+  /** Open a link a plugin panel asked for. Panels are opaque sandboxed
+   *  iframes, so the app window opens it: the desktop app through the opener
+   *  plugin, a browser tab through window.open (still inside the click's
+   *  activation window, because the panel posts its request on click). */
+  async function openPanelUrl(target: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      try {
+        const { openUrl } = await import("@tauri-apps/plugin-opener");
+        await openUrl(target);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    const tab = window.open(target, "_blank");
+    if (tab) tab.opener = null;
+    return tab != null;
+  }
+
+  /** Clipboard for panels, same path as the app's own copy buttons. */
+  async function copyPanelText(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // opaque-origin panels and plain http fall through to a selection copy
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   function panelHost(pluginId: string, panelKey: string): PanelHost {
     return {
       theme: panelTheme,
       context: panelContext,
+      open: openPanelUrl,
+      copy: copyPanelText,
       setTitle: (title) => {
         const fallback = pluginPanels.find((p) => p.key === panelKey)?.title ?? "Panel";
         const next = title ?? fallback;
