@@ -3476,6 +3476,8 @@
     if (!pendingDeleteId && pendingMsgDelete == null && !palette.gotoOpen && !settingsOpen && !pluginsOpen && !lightboxSrc && !pendingSaveConfirm) return;
     const h = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // handled here: on macOS an uncancelled Esc also leaves fullscreen
+        e.preventDefault();
         pendingDeleteId = null;
         pendingMsgDelete = null;
         palette.closeGoto();
