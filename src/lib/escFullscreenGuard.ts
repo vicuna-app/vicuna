@@ -22,6 +22,13 @@ export async function installEscFullscreenGuard(mac: boolean): Promise<() => voi
     if (e.key === "Escape") lastEsc = Date.now();
   };
   window.addEventListener("keydown", onKey, true);
+  // last stop (window, bubble phase): every page handler has already seen the
+  // key, so cancelling here can't hide Esc from the editor's Vim mode etc.; it
+  // only stops macOS from turning an uncancelled Esc into "leave fullscreen"
+  const cancelEsc = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && !e.defaultPrevented) e.preventDefault();
+  };
+  window.addEventListener("keydown", cancelEsc);
   let full = await w.isFullscreen().catch(() => false);
   const unlisten = await w.onResized(async () => {
     const now = await w.isFullscreen().catch(() => full);
@@ -34,6 +41,7 @@ export async function installEscFullscreenGuard(mac: boolean): Promise<() => voi
   });
   return () => {
     window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("keydown", cancelEsc);
     unlisten();
   };
 }
