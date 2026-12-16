@@ -15,6 +15,7 @@ import {
   parseScheduled,
   sortScheduled,
   previewText,
+  editScheduledItem,
   trayScheduleLines,
   scheduledCountLabel,
   type ScheduledItem
@@ -106,6 +107,30 @@ test("previews flatten whitespace, truncate, and name image-only messages", () =
   assert.equal(previewText({ text: "  fix\n the   build " }), "fix the build");
   assert.equal(previewText({ text: "x".repeat(80) }, 10), "x".repeat(9) + "…");
   assert.equal(previewText({ text: "", images: ["data:x"] }), "Image");
+});
+
+test("editing a scheduled item replaces text/images and keeps time, target and missed state", () => {
+  const items = [
+    item({ id: "a", text: "old", images: ["data:image/png;base64,AA"] }),
+    item({ id: "b", text: "other", missed: true, error: "no engine" })
+  ];
+  const out = editScheduledItem(items, "b", { text: "  new text  " });
+  assert.deepEqual(out, [
+    items[0],
+    { id: "b", chatId: "c1", title: "Session", workspace: "/ws", text: "new text", at: NOW + 60_000, createdAt: NOW, missed: true, error: "no engine" }
+  ]);
+  // images-only edits are valid, and an edit without images drops the old ones
+  assert.equal(editScheduledItem(items, "a", { text: "", images: ["data:x"] })?.[0].images?.length, 1);
+  assert.equal(editScheduledItem(items, "a", { text: "no pics" })?.[0].images, undefined);
+  // the input list is never mutated
+  assert.equal(items[1].text, "other");
+});
+
+test("editing refuses unknown ids and empty messages", () => {
+  const items = [item({ id: "a" })];
+  assert.equal(editScheduledItem(items, "gone", { text: "x" }), null);
+  assert.equal(editScheduledItem(items, "a", { text: "   " }), null);
+  assert.equal(editScheduledItem(items, "a", { text: "", images: [] }), null);
 });
 
 test("tray lines are capped with a +N more row and flag missed items", () => {

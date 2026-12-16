@@ -20,6 +20,7 @@
     serverPersist,
     scheduleTarget,
     onDeliverScheduled,
+    onEditScheduled,
     onOpenCustom,
     onRemoveScheduled,
     onConfirmCustom,
@@ -36,6 +37,7 @@
     serverPersist: boolean;
     scheduleTarget: (it: ScheduledItem) => string;
     onDeliverScheduled: (id: string) => void;
+    onEditScheduled: (id: string) => void;
     onOpenCustom: (id: string) => void;
     onRemoveScheduled: (id: string) => void;
     onConfirmCustom: () => void;
@@ -59,6 +61,7 @@
         {#if actions}
           <div class="sched-row-actions">
             <button class="mini-btn primary" data-testid="scheduled-send-now" onclick={() => onDeliverScheduled(it.id)}>Send now</button>
+            <button class="mini-btn" data-testid="scheduled-edit" onclick={() => onEditScheduled(it.id)}>Edit</button>
             <button class="mini-btn" data-testid="scheduled-reschedule" onclick={() => onOpenCustom(it.id)}>Reschedule</button>
             <button class="mini-btn danger" data-testid="scheduled-delete" onclick={() => onRemoveScheduled(it.id)}>Delete</button>
           </div>

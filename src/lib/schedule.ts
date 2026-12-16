@@ -166,6 +166,28 @@ export function parseScheduled(raw: string | null | undefined): ScheduledItem[] 
   return out;
 }
 
+/**
+ * Apply a scheduled-message edit (the Scheduled list's Edit → composer tick):
+ * replace the text/images of one item, keeping its time, target and missed
+ * state untouched. Null when the item is gone or the edit would be empty
+ * (a scheduled message needs text or at least one image, as at creation).
+ */
+export function editScheduledItem(
+  items: ScheduledItem[],
+  id: string,
+  patch: { text: string; images?: string[] }
+): ScheduledItem[] | null {
+  const text = patch.text.trim();
+  const images = patch.images?.length ? [...patch.images] : undefined;
+  if (!text && !images) return null;
+  if (!items.some((x) => x.id === id)) return null;
+  return items.map((x) => {
+    if (x.id !== id) return x;
+    const { images: _old, ...rest } = x;
+    return { ...rest, text, ...(images ? { images } : {}) };
+  });
+}
+
 /** One-line preview of the message text. */
 export function previewText(item: Pick<ScheduledItem, "text" | "images">, max = 60): string {
   const flat = item.text.replace(/\s+/g, " ").trim();
