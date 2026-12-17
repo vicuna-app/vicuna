@@ -56,9 +56,13 @@ try {
 
   Write-Host 'Running Vicuna installer...'
   # Windows PowerShell 5.1 rejects an empty -ArgumentList, so only pass it when set.
-  $StartArgs = @{ FilePath = $InstallerPath; Wait = $true; PassThru = $true }
+  # Not -Wait: it also waits for child processes, and the installer's finish
+  # page launches Vicuna (which stays running in the tray), so the script hung.
+  $StartArgs = @{ FilePath = $InstallerPath; PassThru = $true }
   if ($InstallerArgs.Count -gt 0) { $StartArgs.ArgumentList = $InstallerArgs }
   $proc = Start-Process @StartArgs
+  $null = $proc.Handle  # cache the handle so ExitCode is readable after exit
+  $proc.WaitForExit()
   if ($proc.ExitCode -ne 0) {
     throw "Installer exited with code $($proc.ExitCode)."
   }
