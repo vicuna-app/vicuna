@@ -58,9 +58,25 @@ fn background_task_count(msg: &Value) -> Option<usize> {
 /// itself and its tool calls send `can_use_tool` requests that can only be
 /// answered over stdin (a closed stdin fails every one with
 /// "Tool permission request failed: AbortError: Stream closed").
-fn may_close_stdin(background_tasks: usize) -> bool {
-    background_tasks == 0
+///
+/// Nor while a round is still owed a `result`: Claude runs a round of its own
+/// for every `system/task_notification` (a job finished, or, on `--resume`, a
+/// job the previous process left behind) and answers it with a bare `result`
+/// before it starts on Vicuna's prompt. Closing stdin there failed every
+/// permission request of the user's round with "Stream closed".
+fn may_close_stdin(background_tasks: usize, owed_rounds: usize) -> bool {
+    background_tasks == 0 && owed_rounds == 0
 }
+
+/// Rounds a message makes Claude run on its own (each one ends in a `result`).
+fn self_started_rounds(msg: &Value) -> usize {
+    usize::from(msg.get("type").and_then(|t| t.as_str()) == Some("system")
+        && msg.get("subtype").and_then(|s| s.as_str()) == Some("task_notification"))
+}
+
+/// A notification merged into Vicuna's round never gets a `result` of its own:
+/// once Claude has been quiet this long after a `result`, close stdin anyway.
+const OWED_ROUND_GRACE: Duration = Duration::from_secs(30);
 const OUTPUT_CAP: usize = 32 * 1024;
 
 // ---------- process ----------
@@ -612,6 +628,9 @@ async fn run_process(
     // fires while the engine streams faster than it, so Stop went unseen
     let mut stop_tick = crate::work_agent::stop_check_interval();
     let mut bg_tasks = 0usize;
+    // rounds still owed a `result`: the prompt written above, plus each
+    // queued prompt and self-started round (see `may_close_stdin`)
+    let mut owed_rounds = 1usize;
     // a `result` arrived while background tasks kept stdin open
     let mut idle_waiting = false;
     let mut last_activity = Instant::now();
@@ -635,6 +654,7 @@ async fn run_process(
                 if let Some(n) = background_task_count(&msg) {
                     bg_tasks = n;
                 }
+                owed_rounds += self_started_rounds(&msg);
                 match msg.get("type").and_then(|t| t.as_str()) {
                     Some("system") if msg.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
                         got_output = true;
@@ -656,6 +676,7 @@ async fn run_process(
                     }
                     Some("result") => {
                         got_output = true;
+                        owed_rounds = owed_rounds.saturating_sub(1);
                         let gen_ms = msg.get("duration_ms").and_then(|d| d.as_u64())
                             .unwrap_or_else(|| started.elapsed().as_millis() as u64);
                         let out_tokens = msg.pointer("/usage/output_tokens").and_then(|t| t.as_f64());
@@ -681,7 +702,7 @@ async fn run_process(
                         // queued messages run as the next prompt of this turn
                         let queued = acp::take_queue(turn);
                         if queued.is_empty() {
-                            if may_close_stdin(bg_tasks) {
+                            if may_close_stdin(bg_tasks, owed_rounds) {
                                 writer = None; // close stdin: the CLI exits
                             } else {
                                 idle_waiting = true; // Claude resumes when its job ends
@@ -689,6 +710,7 @@ async fn run_process(
                             continue;
                         }
                         idle_waiting = false;
+                        owed_rounds += 1;
                         let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
                         let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
                         emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
@@ -716,7 +738,8 @@ async fn run_process(
                         let _ = w.send(line(&control_request("vicuna-stop", json!({ "subtype": "interrupt" }))));
                     }
                 }
-                if idle_waiting && bg_tasks == 0 && writer.is_some() && last_activity.elapsed() > BG_RESUME_GRACE {
+                let grace = if owed_rounds > 0 { OWED_ROUND_GRACE } else { BG_RESUME_GRACE };
+                if idle_waiting && bg_tasks == 0 && writer.is_some() && last_activity.elapsed() > grace {
                     writer = None; // jobs done but Claude never resumed
                 }
                 if soft && stop.load(Ordering::Relaxed) {
@@ -750,8 +773,30 @@ mod tests {
         assert_eq!(background_task_count(&ended), Some(0));
         assert_eq!(background_task_count(&json!({"type":"system","subtype":"init"})), None);
         // the regression: a result while a job runs must not close stdin
-        assert!(!may_close_stdin(1));
-        assert!(may_close_stdin(0));
+        assert!(!may_close_stdin(1, 0));
+        assert!(may_close_stdin(0, 0));
+    }
+
+    #[test]
+    fn stdin_stays_open_for_the_prompt_after_a_replayed_notification() {
+        // stdout of a `--resume` whose previous process left a background job
+        // (claude 2.1.326): the notification's own round ends before the
+        // prompt's round even starts
+        let replay = [
+            json!({"type":"system","subtype":"task_notification","task_id":"b0zd8yc0u","status":"stopped"}),
+            json!({"type":"system","subtype":"init","session_id":"s"}),
+            json!({"type":"result","subtype":"success","result":""}),
+        ];
+        let mut owed = 1usize; // Vicuna's prompt
+        for m in &replay {
+            owed += self_started_rounds(m);
+            if m["type"] == "result" { owed = owed.saturating_sub(1); }
+        }
+        assert_eq!(owed, 1);
+        assert!(!may_close_stdin(0, owed), "the user's round still needs stdin for permissions");
+        // its own result then ends the turn
+        assert!(may_close_stdin(0, owed - 1));
+        assert_eq!(self_started_rounds(&json!({"type":"system","subtype":"init"})), 0);
     }
 
     #[test]
