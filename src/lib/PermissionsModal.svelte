@@ -3,6 +3,8 @@
   import type { Chat } from "$lib/store";
   import { MAX_REPORT_HOPS, clampReportHops, sessionPermissions } from "$lib/leadSessions";
   import { hasWorkspace, workspaceDefaultTitle } from "$lib/workspaceDefaults";
+  import { listBackendSavedServers, listServers, shareSavedServer } from "$lib/bridge";
+  import { NO_SAVED_SERVERS, addableServers, remotePermissionText, serverHost, type SavedServerRow } from "$lib/savedServers";
 
   let {
     chat,
@@ -10,7 +12,9 @@
     onSet,
     onSetDefault,
     onSetWorkspaceDefault,
-    onClose
+    onClose,
+    serverName = "this computer",
+    remoteServerId = null
   }: {
     chat: Chat;
     busy: boolean;
@@ -18,7 +22,40 @@
     onSetDefault?: () => Promise<void>;
     onSetWorkspaceDefault?: () => Promise<void>;
     onClose: () => void;
+    /** Display name of the server this session runs on. */
+    serverName?: string;
+    /** Saved-server id when the window views a remote server, else null. */
+    remoteServerId?: string | null;
   } = $props();
+
+  // Servers saved on the session's server (token-free) + this app's extras.
+  let onServerList = $state<SavedServerRow[] | null>(null);
+  let clientList = $state<SavedServerRow[]>([]);
+  let listErr = $state<string | null>(null);
+  let adding = $state<string | null>(null);
+  const addable = $derived(remoteServerId ? addableServers(clientList, onServerList ?? [], remoteServerId) : []);
+  async function loadSaved() {
+    try {
+      onServerList = await listBackendSavedServers();
+      listErr = null;
+    } catch (e) {
+      listErr = e instanceof Error ? e.message : String(e);
+    }
+    if (remoteServerId) clientList = await listServers().catch(() => []);
+  }
+  $effect(() => { void loadSaved(); });
+  async function addToServer(sourceId: string) {
+    if (!remoteServerId || adding) return;
+    adding = sourceId;
+    listErr = null;
+    try {
+      onServerList = await shareSavedServer(remoteServerId, sourceId);
+    } catch (e) {
+      listErr = e instanceof Error ? e.message : String(e);
+    } finally {
+      adding = null;
+    }
+  }
 
   const perms = $derived(sessionPermissions(chat));
   const workspace = $derived(chat.workspace ?? null);
@@ -77,7 +114,33 @@
       />
     </label>
   </div>
-  <label class="permission-row"><input type="checkbox" data-testid="permission-remote" checked={perms.remote} disabled={busy} onchange={(e) => void onSet("remote", e.currentTarget.checked)} /><span><b>Use sessions on other servers</b><small>List, read, search, and (with Message other sessions) create and message sessions on servers saved on this machine. As the lead, also stop and archive sessions there{chat.role === "lead" ? "" : " (stopping/archiving needs the lead)"}.</small></span></label>
+  <label class="permission-row"><input type="checkbox" data-testid="permission-remote" checked={perms.remote} disabled={busy} onchange={(e) => void onSet("remote", e.currentTarget.checked)} /><span><b>Use sessions on other servers</b><small>List, read, search, and (with Message other sessions) create and message sessions on other servers. As the lead, also stop and archive sessions there{chat.role === "lead" ? "" : " (stopping/archiving needs the lead)"}.</small></span></label>
+  <div class="saved-servers" data-testid="saved-servers">
+    <b class="saved-title" data-testid="saved-servers-title">{remotePermissionText(serverName, !!remoteServerId)}</b>
+    {#if onServerList === null && !listErr}
+      <small class="muted">Loading…</small>
+    {:else if onServerList && onServerList.length === 0}
+      <small class="muted" data-testid="saved-servers-empty">{NO_SAVED_SERVERS}</small>
+    {:else if onServerList}
+      <ul data-testid="saved-servers-list">
+        {#each onServerList as sv (sv.id)}
+          <li><span>{sv.name}</span><small>{serverHost(sv.url)}</small></li>
+        {/each}
+      </ul>
+    {/if}
+    {#if listErr}<small class="saved-err" role="alert">{listErr}</small>{/if}
+    {#if remoteServerId && addable.length > 0}
+      <div class="saved-add" data-testid="saved-servers-add">
+        <small class="muted">Add from this app (copies its address and token to {serverName}):</small>
+        <ul>
+          {#each addable as sv (sv.id)}
+            <li><span>{sv.name}</span><small>{serverHost(sv.url)}</small>
+              <button type="button" class="perm-btn" data-testid="saved-server-add-btn" disabled={adding !== null} onclick={() => addToServer(sv.id)}>{adding === sv.id ? "Adding…" : "Add"}</button></li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+  </div>
   {#if onSetDefault || onSetWorkspaceDefault}
     <div class="perm-defaults">
       <span class="perm-feedback" role="status">{saveErr ?? feedback}</span>
@@ -101,6 +164,13 @@
   .permission-subrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 0 14px 28px; cursor: pointer; }
   .permission-subrow.disabled { opacity: 0.55; cursor: default; }
   .permission-subrow input[type="number"] { width: 64px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; text-align: center; flex-shrink: 0; }
+  .saved-servers { display: grid; gap: 6px; padding: 0 0 14px 28px; font-size: 13px; }
+  .saved-servers ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+  .saved-servers li { display: flex; align-items: center; gap: 8px; }
+  .saved-servers li small { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .saved-servers .muted { color: var(--muted); }
+  .saved-err { color: var(--danger, #c33); }
+  .saved-add { display: grid; gap: 4px; margin-top: 4px; }
   .perm-defaults { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 14px; border-top: 1px solid var(--border); }
   .perm-feedback { flex: 1; color: var(--muted); font-size: 12px; }
   .perm-btn { padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }

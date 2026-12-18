@@ -10249,7 +10249,7 @@
 {#if permissionsFor}
   {@const permChat = permissionsFor === HOME_PERMS ? homePermChat : chats.find((c) => c.id === permissionsFor)}
   {#if permChat}
-    <PermissionsModal chat={permChat} busy={permissionBusy} onSet={setSessionPermission} onSetDefault={setPermissionsAsDefault} onSetWorkspaceDefault={setPermissionsAsWorkspaceDefault} onClose={() => (permissionsFor = null)} />
+    <PermissionsModal chat={permChat} busy={permissionBusy} onSet={setSessionPermission} onSetDefault={setPermissionsAsDefault} onSetWorkspaceDefault={setPermissionsAsWorkspaceDefault} serverName={onServer ? srv.srvLabel : "this computer"} remoteServerId={onServer ? activeServer : null} onClose={() => (permissionsFor = null)} />
   {/if}
 {/if}
 {#if bridges.telegramFor}

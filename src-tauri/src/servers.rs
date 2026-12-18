@@ -82,10 +82,27 @@ pub fn load() -> Vec<ServerEntry> {
 
 fn save(list: &[ServerEntry]) -> Result<(), String> {
     let p = path().ok_or("no home folder")?;
+    save_at(&p, list)
+}
+
+fn save_at(p: &std::path::Path, list: &[ServerEntry]) -> Result<(), String> {
+    let p = p.to_path_buf();
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&p, serde_json::to_string_pretty(list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = opts.open(&p).map_err(|e| e.to_string())?;
+        f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -209,7 +226,11 @@ pub async fn request(url: &str, token: &str, path: &str, body: Option<&Value>, t
 }
 
 pub fn list() -> Vec<ServerInfo> {
-    let mut l = load();
+    list_from(&load())
+}
+
+fn list_from(entries: &[ServerEntry]) -> Vec<ServerInfo> {
+    let mut l = entries.to_vec();
     l.sort_by(|a, b| b.last_used.cmp(&a.last_used));
     l.iter().map(ServerInfo::from).collect()
 }
@@ -256,6 +277,57 @@ pub async fn connect(url_input: &str, token: Option<String>, name: Option<String
     };
     save(&l)?;
     Ok(ServerInfo::from(&entry))
+}
+
+/// Add (or refresh the token/name of) a saved server pushed from another
+/// client. Deduped by normalized URL; malformed URLs are refused. Never
+/// returns or logs the token.
+fn add_in(list: &mut Vec<ServerEntry>, url_input: &str, name: Option<&str>, token: &str) -> Result<ServerInfo, String> {
+    let (url, _) = parse_server_url(url_input)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("The server entry has no token.".into());
+    }
+    let entry = match list.iter_mut().find(|s| s.url == url) {
+        Some(s) => {
+            s.token = token.to_string();
+            s.name = resolve_name(&url, name, Some(&s.name));
+            s.clone()
+        }
+        None => {
+            let s = ServerEntry { id: random_id(), name: resolve_name(&url, name, None), url, token: token.to_string(), last_used: 0 };
+            list.push(s.clone());
+            s
+        }
+    };
+    Ok(ServerInfo::from(&entry))
+}
+
+/// Server side of "Add from this app": save into this machine's servers.json.
+pub fn add_saved(url: &str, name: Option<&str>, token: &str) -> Result<ServerInfo, String> {
+    let mut l = load();
+    let info = add_in(&mut l, url, name, token)?;
+    save(&l)?;
+    Ok(info)
+}
+
+/// Client side: copy saved server `source_id` (url, name, token) to server
+/// `target_id` over its authenticated bridge. Done in Rust so the token
+/// never reaches JS. Returns the target's token-free list afterwards.
+pub async fn share_to(target_id: &str, source_id: &str) -> Result<Value, String> {
+    if target_id == LOCAL_ID || target_id == source_id {
+        return Err("Pick a different server to copy.".into());
+    }
+    let all = load();
+    let target = all.iter().find(|s| s.id == target_id).ok_or("That server is no longer in your list.")?;
+    let src = all.iter().find(|s| s.id == source_id).ok_or("That saved server is no longer in this app.")?;
+    let body = json!({ "cmd": "saved_servers_add", "args": { "url": src.url, "name": src.name, "token": src.token } });
+    let v = request(&target.url, &target.token, "/invoke", Some(&body), Duration::from_secs(20)).await?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let e = v.get("error").and_then(Value::as_str).unwrap_or("the server refused");
+        return Err(if e.contains("unknown bridge command") { "That server's Vicuna is too old for this. Upgrade it first.".into() } else { e.to_string() });
+    }
+    Ok(v.get("data").cloned().unwrap_or(Value::Null))
 }
 
 pub fn touch(id: &str) -> Result<(), String> {
@@ -791,6 +863,37 @@ pub async fn lb_proxy_url(_id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_dedupes_by_url_rejects_bad_urls_and_hides_tokens() {
+        let mut l = Vec::new();
+        let a = add_in(&mut l, "https://deck.tail1.ts.net:8443/", Some("Deck"), "t1").unwrap();
+        let b = add_in(&mut l, "deck.tail1.ts.net:8443", None, "t2").unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(a.id, b.id);
+        assert_eq!(l[0].token, "t2");
+        assert_eq!(l[0].name, "Deck");
+        assert!(add_in(&mut l, "ftp://x", None, "t").is_err());
+        assert!(add_in(&mut l, "https://x/path", None, "t").is_err());
+        assert!(add_in(&mut l, "", None, "t").is_err());
+        assert!(add_in(&mut l, "https://y", None, "  ").is_err());
+        assert_eq!(l.len(), 1);
+        let shown = serde_json::to_string(&list_from(&l)).unwrap();
+        assert!(!shown.contains("t2") && !shown.contains("token"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vicuna-srv-test-{}", random_id()));
+        let p = dir.join("servers.json");
+        let mut l = Vec::new();
+        add_in(&mut l, "http://10.0.0.2:7421", None, "secret").unwrap();
+        save_at(&p, &l).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn urls_parse() {

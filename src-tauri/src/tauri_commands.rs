@@ -202,6 +202,14 @@ pub(crate) fn server_remove(id: String) -> Result<(), String> {
     servers::remove(&id)
 }
 
+/// "Add from this app": copy saved server `source_id` (with its token) to
+/// server `target_id`'s own saved list. The token stays in Rust.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn server_share_saved(target_id: String, source_id: String) -> Result<serde_json::Value, String> {
+    servers::share_to(&target_id, &source_id).await
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) fn server_rename(app: AppHandle, id: String, name: Option<String>) -> Result<servers::ServerInfo, String> {
