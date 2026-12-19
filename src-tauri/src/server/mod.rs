@@ -516,16 +516,7 @@ async fn dispatch(
         // A window (re)opening a session asks whether its Work turn is still
         // running here; it then keeps polling the same channel, whose queue
         // held every event since the previous window went away.
-        "work_agent_live" => {
-            let live = st.session_turns.lock().map(|m| m.clone()).unwrap_or_default();
-            let mut out = serde_json::Map::new();
-            for (sid, (tid, ch, started_ms)) in live {
-                if st.agent.get_turn(&tid).is_some() {
-                    out.insert(sid, serde_json::json!({ "turnId": tid, "channel": ch, "startedMs": started_ms }));
-                }
-            }
-            Ok(serde_json::Value::Object(out))
-        }
+        "work_agent_live" => Ok(turns::live_map(&st)),
         "work_agent_turn_live" => Ok(serde_json::json!(crate::work_agent::turn_is_live(&st.agent, &s("turnId")?))),
         "work_agent_stop" => {
             let turn = st.agent.get_turn(&s("turnId")?).ok_or("unknown turn")?;

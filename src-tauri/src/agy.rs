@@ -7,7 +7,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -211,8 +210,9 @@ pub async fn account_engine_info(account: &str, engine: crate::work_engine::Engi
 
 // ---------- models ----------
 
-/// Per (binary, account): free and paid accounts list different models.
-static MODELS: Mutex<Vec<(PathBuf, Option<String>, Vec<OpencodeModel>)>> = Mutex::new(Vec::new());
+// Fetched fresh on every call (per binary + account: free and paid
+// accounts list different models): a process-lifetime cache hid newly
+// released provider models until a Vicuna restart, so no cache here.
 
 fn provider_of(id: &str) -> &'static str {
     if id.starts_with("gemini") {
@@ -252,10 +252,6 @@ pub async fn list_models() -> Result<Vec<OpencodeModel>, String> {
 
 pub async fn list_models_for(account: Option<&str>) -> Result<Vec<OpencodeModel>, String> {
     let cli = find_agy().ok_or_else(missing_message)?;
-    let acct = account.map(str::to_string);
-    if let Some(cached) = MODELS.lock().ok().and_then(|g| g.iter().find(|(p, a, _)| *p == cli && *a == acct).map(|x| x.2.clone())) {
-        return Ok(cached);
-    }
     if let Some(a) = account {
         if !crate::agy_accounts::signed_in(a) {
             return Err(crate::agy_accounts::not_signed_in_message(a));
@@ -275,10 +271,6 @@ pub async fn list_models_for(account: Option<&str>) -> Result<Vec<OpencodeModel>
             "agy models listed nothing{}",
             if err.is_empty() { String::new() } else { format!(": {err}") }
         ));
-    }
-    if let Ok(mut g) = MODELS.lock() {
-        g.retain(|(p, a, _)| !(*p == cli && *a == acct));
-        g.push((cli, acct, models.clone()));
     }
     Ok(models)
 }
