@@ -23,6 +23,14 @@ test("the remote-servers and reportHops permissions round-trip through extra JSO
   assert.deepEqual(parseChatExtra(raw), { role: "lead", permissions: { remote: true, reportHops: 7 } });
 });
 
+test("per-server permission switches round-trip through extra JSON", () => {
+  const raw = chatExtraJson({ role: "lead", permissions: { remote: true, servers: { deck: false, vps: false, other: true } } });
+  assert.deepEqual(parseChatExtra(raw), { role: "lead", permissions: { remote: true, servers: { deck: false, vps: false, other: true } } });
+  assert.deepEqual(parseChatExtra({ permissions: { servers: { deck: false, bad: "x", nope: 1 } } }), { permissions: { servers: { deck: false } } });
+  assert.deepEqual(parseChatExtra({ permissions: { servers: { bad: "x" } } }), {});
+  assert.deepEqual(parseChatExtra({ permissions: { servers: ["deck"] } }), {});
+});
+
 test("sidebar menu exposes the permissions modal and both toggles", async () => {
   const read = (f: string) => readFile(new URL(`../src/lib/${f}`, import.meta.url), "utf8");
   const app = await read("ChatApp.svelte");

@@ -125,12 +125,18 @@ export function parseChatExtra(raw: unknown): ChatExtra {
   if (o.pinned === true) out.pinned = true;
   if (o.archived === true) out.archived = true;
   if (o.permissions && typeof o.permissions === "object") {
-    const permissions: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number } = {};
+    const permissions: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number; servers?: Record<string, boolean> } = {};
     if (typeof o.permissions.read === "boolean") permissions.read = o.permissions.read;
     if (typeof o.permissions.message === "boolean") permissions.message = o.permissions.message;
     if (typeof o.permissions.remote === "boolean") permissions.remote = o.permissions.remote;
     const hops = clampReportHops(o.permissions.reportHops);
     if (hops !== undefined) permissions.reportHops = hops;
+    if (o.permissions.servers && typeof o.permissions.servers === "object" && !Array.isArray(o.permissions.servers)) {
+      const servers = Object.fromEntries(
+        Object.entries(o.permissions.servers).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean")
+      );
+      if (Object.keys(servers).length) permissions.servers = servers;
+    }
     if (Object.keys(permissions).length) out.permissions = permissions;
   }
   if (o.mcpEnabled && typeof o.mcpEnabled === "object" && !Array.isArray(o.mcpEnabled)) {
