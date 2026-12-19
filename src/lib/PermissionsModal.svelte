@@ -18,7 +18,7 @@
   }: {
     chat: Chat;
     busy: boolean;
-    onSet: (key: "read" | "message" | "remote" | "reportHops", value: boolean | number) => Promise<void>;
+    onSet: (key: "read" | "message" | "remote" | "reportHops" | "servers", value: boolean | number | Record<string, boolean>) => Promise<void>;
     onSetDefault?: () => Promise<void>;
     onSetWorkspaceDefault?: () => Promise<void>;
     onClose: () => void;
@@ -124,7 +124,11 @@
     {:else if onServerList}
       <ul data-testid="saved-servers-list">
         {#each onServerList as sv (sv.id)}
-          <li><span>{sv.name}</span><small>{serverHost(sv.url)}</small></li>
+          <li class:off={!perms.remote || chat.permissions?.servers?.[sv.id] === false}><span>{sv.name}</span><small>{serverHost(sv.url)}</small>
+            <label class="switch" title={perms.remote ? "Let this session use this server" : "Turn on “Use sessions on other servers” first"}>
+              <input type="checkbox" role="switch" data-testid="saved-server-toggle" aria-label={`Use ${sv.name} in this session`} checked={chat.permissions?.servers?.[sv.id] !== false} disabled={busy || !perms.remote} onchange={(e) => void onSet("servers", { [sv.id]: e.currentTarget.checked })} />
+              <span class="slider"></span>
+            </label></li>
         {/each}
       </ul>
     {/if}
@@ -169,6 +173,17 @@
   .saved-servers li { display: flex; align-items: center; gap: 8px; }
   .saved-servers li small { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .saved-servers .muted { color: var(--muted); }
+  .saved-servers li.off > span, .saved-servers li.off > small { opacity: 0.5; }
+  .switch { position: relative; display: inline-block; width: 30px; height: 18px; flex: none; }
+  .switch input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .switch input:disabled { cursor: default; }
+  .switch .slider { position: absolute; inset: 0; border-radius: 999px; background: var(--hover-3, #8884); transition: background 0.15s; pointer-events: none; }
+  .switch .slider::before { content: ""; position: absolute; width: 14px; height: 14px; left: 2px; top: 2px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(12px); }
+  .switch input:disabled + .slider { opacity: 0.5; }
+  .switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { .switch .slider, .switch .slider::before { transition: none; } }
   .saved-err { color: var(--danger, #c33); }
   .saved-add { display: grid; gap: 4px; margin-top: 4px; }
   .perm-defaults { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 14px; border-top: 1px solid var(--border); }

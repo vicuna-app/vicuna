@@ -51,6 +51,21 @@ pub fn resolve(name: &str, saved: &[ServerEntry]) -> Result<ServerEntry, String>
     })
 }
 
+/// Saved servers this session switched off (`permissions.servers.<id> = false`).
+pub fn disabled_ids(extra: &Value) -> Vec<String> {
+    extra.pointer("/permissions/servers").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, v)| v.as_bool() == Some(false)).map(|(k, _)| k.clone()).collect()
+}
+
+/// `resolve`, refusing servers the calling session switched off.
+pub fn resolve_for(name: &str, saved: &[ServerEntry], disabled: &[String]) -> Result<ServerEntry, String> {
+    let entry = resolve(name, saved)?;
+    if disabled.contains(&entry.id) {
+        return Err(format!("{} is switched off for this session (Permissions… in the session menu).", entry.name));
+    }
+    Ok(entry)
+}
+
 /// Text for `action: "servers"`.
 pub fn servers_text(saved: &[ServerEntry]) -> String {
     if saved.is_empty() {
@@ -99,11 +114,13 @@ fn row_text(r: &Value) -> String {
 
 /// Run one `manage_sessions` action on a remote server.
 pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &Value, next_hops: u32) -> Result<String, String> {
-    let saved = servers::load();
+    let mut saved = servers::load();
+    let disabled = crate::vicuna_mcp::session_disabled_servers(lead_id).await;
     if action == "servers" {
+        saved.retain(|s| !disabled.contains(&s.id));
         return Ok(servers_text(&saved));
     }
-    let entry = resolve(args.get("server").and_then(Value::as_str).unwrap_or(""), &saved)?;
+    let entry = resolve_for(args.get("server").and_then(Value::as_str).unwrap_or(""), &saved, &disabled)?;
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let report = args.get("report").and_then(Value::as_bool) != Some(false);
     let name = &entry.name;
@@ -164,8 +181,8 @@ pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &
 
 /// `read_session` with `server`: the remote session's history, paged here
 /// (`offset`/`limit`/`tail`, `max_chars_per_message`, `plain`).
-pub async fn read(server: &str, session_id: &str, args: &Value) -> Result<String, String> {
-    let entry = resolve(server, &servers::load())?;
+pub async fn read(server: &str, disabled: &[String], session_id: &str, args: &Value) -> Result<String, String> {
+    let entry = resolve_for(server, &servers::load(), disabled)?;
     // updated servers answer `omit_images` with lightweight `images_meta` +
     // `uploads`; older ones ignore it and still send base64 (`page` strips it)
     let s = cli(&entry, "get", json!({"id": session_id, "omit_images": true})).await?;
@@ -185,8 +202,8 @@ fn message_images_meta(m: &Value) -> Vec<Value> {
 
 /// `read_attachment` with `server`: ONE inline image or upload file through
 /// the remote's `server_read_attachment` action.
-pub async fn read_attachment(server: &str, session_id: &str, which: &crate::attachments::Which) -> Result<crate::attachments::Attachment, String> {
-    let entry = resolve(server, &servers::load())?;
+pub async fn read_attachment(server: &str, disabled: &[String], session_id: &str, which: &crate::attachments::Which) -> Result<crate::attachments::Attachment, String> {
+    let entry = resolve_for(server, &servers::load(), disabled)?;
     fetch_attachment(&entry.name, &entry.url, &entry.token, session_id, which).await
 }
 
@@ -259,8 +276,8 @@ fn page(server: &str, s: &Value, args: &Value) -> Value {
 }
 
 /// `search_sessions` with `server`.
-pub async fn search(server: &str, query: &str, limit: i64) -> Result<String, String> {
-    let entry = resolve(server, &servers::load())?;
+pub async fn search(server: &str, disabled: &[String], query: &str, limit: i64) -> Result<String, String> {
+    let entry = resolve_for(server, &servers::load(), disabled)?;
     let body = json!({"cmd": "server_search_chats", "args": {"query": query, "limit": limit.clamp(1, 50)}});
     let v = servers::request(&entry.url, &entry.token, "/invoke", Some(&body), CALL_TIMEOUT).await?;
     let mut data = unwrap_invoke(v).map_err(|e| format!("{}: {e}", entry.name))?;
@@ -369,6 +386,16 @@ mod tests {
 
     fn e(id: &str, name: &str, url: &str) -> ServerEntry {
         ServerEntry { id: id.into(), url: url.into(), name: name.into(), token: "t".into(), last_used: 0 }
+    }
+
+    #[test]
+    fn switched_off_servers_are_refused() {
+        let saved = vec![e("a1", "VPS", "https://vps.tail1.ts.net:8443"), e("b2", "deck", "http://100.1.2.3:7421")];
+        let off = disabled_ids(&json!({"permissions": {"servers": {"b2": false, "a1": true}}}));
+        assert_eq!(off, vec!["b2".to_string()]);
+        assert_eq!(resolve_for("vps", &saved, &off).unwrap().id, "a1");
+        assert!(resolve_for("deck", &saved, &off).unwrap_err().contains("switched off"));
+        assert!(disabled_ids(&Value::Null).is_empty());
     }
 
     #[test]
