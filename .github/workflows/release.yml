@@ -248,10 +248,17 @@ jobs:
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --prerelease --title "Latest dev build" || true
           gh release upload latest --clobber src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-          # signed updater bundle for the Dev update channel (publish-dev writes latest.json)
-          shopt -s nullglob
-          upd=(src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig)
-          if [ ${#upd[@]} -gt 0 ]; then gh release upload latest --clobber "${upd[@]}"; fi
+          # signed updater bundle for the Dev update channel (publish-dev writes latest.json).
+          # Versioned name: an unversioned Vicuna.app.tar.gz was overwritten by the next
+          # push's build while latest.json still carried the previous build's signature,
+          # so in-app installs failed with "The signature verification failed".
+          mac=src-tauri/target/universal-apple-darwin/release/bundle/macos
+          if [ -f "$mac/Vicuna.app.tar.gz" ] && [ -f "$mac/Vicuna.app.tar.gz.sig" ]; then
+            name="Vicuna_${DEV_VERSION}_universal.app.tar.gz"
+            cp "$mac/Vicuna.app.tar.gz" "$RUNNER_TEMP/$name"
+            cp "$mac/Vicuna.app.tar.gz.sig" "$RUNNER_TEMP/$name.sig"
+            gh release upload latest --clobber "$RUNNER_TEMP/$name" "$RUNNER_TEMP/$name.sig"
+          fi
 
       - name: Update release notes
         if: ${{ !inputs.version }}
@@ -765,7 +772,7 @@ jobs:
           const v = process.env.DEV_VERSION;
           const base = `https://github.com/${process.env.REPO}/releases/download/latest`;
           const bundles = {
-            mac: 'Vicuna.app.tar.gz',
+            mac: `Vicuna_${v}_universal.app.tar.gz`,
             win: `Vicuna_${v}_x64-setup.exe`,
             linux: `Vicuna_${v}_amd64.AppImage`
           };
@@ -799,8 +806,12 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           gh release view latest --repo "$REPO" --json assets -q '.assets[].name' | while read -r name; do
-            if [[ "$name" =~ ^Vicuna_(.+)_(universal\.dmg|x64-setup\.exe(\.sig)?|amd64\.(AppImage|deb)(\.sig)?)$ ]] && [ "${BASH_REMATCH[1]}" != "$DEV_VERSION" ]; then
+            if [[ "$name" =~ ^Vicuna_(.+)_(universal\.(dmg|app\.tar\.gz(\.sig)?)|x64-setup\.exe(\.sig)?|amd64\.(AppImage|deb)(\.sig)?)$ ]] && [ "${BASH_REMATCH[1]}" != "$DEV_VERSION" ]; then
               echo "Deleting stale $name"
+              gh release delete-asset latest "$name" --repo "$REPO" --yes || true
+            fi
+            # the old unversioned updater bundle (before versioned names)
+            if [[ "$name" == "Vicuna.app.tar.gz" || "$name" == "Vicuna.app.tar.gz.sig" ]]; then
               gh release delete-asset latest "$name" --repo "$REPO" --yes || true
             fi
           done
