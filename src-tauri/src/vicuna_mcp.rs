@@ -1057,7 +1057,8 @@ fn list_sessions_schema() -> Value {
                 "sort": { "type": "string", "enum": ["recent", "created", "title"], "description": "recent = last activity, newest first (default)." },
                 "since": { "type": "string", "description": "Only sessions active since: `30m`, `2h`, `3d`, `1w`, a local `2026-11-19 14:30`, ISO 8601, or epoch ms." },
                 "offset": { "type": "integer", "minimum": 0, "description": "0-based offset (default 0)." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum rows (default 20)." }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum rows (default 20)." },
+                "server": { "type": "string", "description": "List Work sessions on another Vicuna server the user saved (its name) instead of this one. Needs the \"Use sessions on other servers\" permission; only `include_archived` applies there." }
             }
         }
     })
@@ -1766,7 +1767,15 @@ async fn list_sessions_from_pool(pool: &sqlx::SqlitePool, args: &Value) -> Resul
     crate::session_insight::list(pool, args, &live_sessions()).await
 }
 
-async fn list_sessions(args: &Value) -> Value {
+async fn list_sessions(target: Option<&Target>, args: &Value) -> Value {
+    if let Some(server) = remote_server(args) {
+        if let Err(e) = remote_gate(target).await { return text_result(&e, true); }
+        let all = args.get("include_archived").and_then(Value::as_bool) == Some(true);
+        return match crate::server::remote_lead::list(&server, &caller_disabled_servers(target).await, all).await {
+            Ok(t) => text_result(&t, false),
+            Err(e) => text_result(&e, true),
+        };
+    }
     let pool = match db_pool().await {
         Ok(p) => p,
         Err(e) => return text_result(&e, true),
@@ -1778,6 +1787,10 @@ async fn list_sessions(args: &Value) -> Value {
 }
 
 async fn session_overview(args: &Value) -> Value {
+    // never answer a remote ask with this server's sessions
+    if remote_server(args).is_some() {
+        return text_result("session_overview only covers this server. For another server use list_sessions or read_session with `server`.", true);
+    }
     let pool = match db_pool().await {
         Ok(p) => p,
         Err(e) => return text_result(&e, true),
@@ -2540,7 +2553,7 @@ async fn handle_rpc(
                 (Some(t), SCHEDULE_TOOL) => schedule_wakeup(t, &args, client_gone).await,
                 (Some(t), MANAGE_SESSIONS_TOOL) => manage_sessions(t, &args, client_gone).await,
                 (Some(t), MANAGE_SCHEDULE_TOOL) => manage_schedule(t, &args, client_gone).await,
-                (t, LIST_SESSIONS_TOOL) => if may_read_other(t, "__all__").await { list_sessions(&args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
+                (t, LIST_SESSIONS_TOOL) => if may_read_other(t, "__all__").await { list_sessions(t, &args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
                 (t, OVERVIEW_TOOL) => if may_read_other(t, "__all__").await { session_overview(&args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
                 (t, SEARCH_TOOL) => if remote_server(&args).is_some() || may_read_other(t, "__all__").await { search_sessions(t, &args).await } else { text_result("This session is not allowed to read other sessions (Permissions… in the session menu).", true) },
                 (_, USAGE_TOOL) => usage_status(&args).await,
