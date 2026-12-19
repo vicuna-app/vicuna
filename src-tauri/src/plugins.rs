@@ -15,7 +15,8 @@
 //!
 //! Source resolution for `owner/repo` / `https://github.com/owner/repo`:
 //! the latest release's `vicuna-plugin.json` asset, else the file at the
-//! default branch. Private repos authenticate with `GH_TOKEN` /
+//! default branch. Public downloads use GitHub web and raw URLs without
+//! credentials. Private repos authenticate with `GH_TOKEN` /
 //! `GITHUB_TOKEN`, else `gh auth token` on the server.
 //!
 //! Installed plugins live in `~/vicuna/plugins/<id>/` (`VICUNA_PLUGINS_DIR`
@@ -688,16 +689,83 @@ async fn unpack_binary_async(asset: &str, bytes: Vec<u8>) -> Result<(String, Vec
     r
 }
 
+enum ReleaseAssets {
+    Public(String),
+    Private(Vec<(String, String)>),
+}
+
+impl ReleaseAssets {
+    fn url(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Public(base) => Some(format!("{base}/{name}")),
+            Self::Private(assets) => assets.iter().find(|(n, _)| n == name).map(|(_, url)| url.clone()),
+        }
+    }
+}
+
 /// Where a plugin's other files come from: the same place its manifest did.
 enum FileSrc {
-    /// Release assets by name → API asset URL.
-    Release { assets: Vec<(String, String)>, token: Option<String> },
+    /// Public tag-specific URLs or private API asset URLs.
+    Release { assets: ReleaseAssets, token: Option<String> },
     /// `contents/<file>` on the default branch.
     Branch { api: String, owner: String, repo: String, token: Option<String> },
     /// Beside a direct manifest URL.
     BaseUrl(String),
     /// A local folder on disk.
     Local(PathBuf),
+}
+
+async fn fetch_repo(c: &reqwest::Client, api: &str, owner: &str, repo: &str) -> Result<(Vec<u8>, FileSrc), String> {
+    // Keep the GitHub API override self-contained for local mirrors and tests.
+    let (web, raw) = if api == GITHUB_API {
+        ("https://github.com", "https://raw.githubusercontent.com")
+    } else {
+        (api, api)
+    };
+    // Resolve latest once so a new release mid-install cannot mix a manifest
+    // with another version's binaries. With no releases GitHub redirects to
+    // /releases, and private repos return 404 to anonymous requests.
+    let releases = format!("{web}/{owner}/{repo}/releases");
+    let latest = c.head(format!("{releases}/latest")).send().await.map_err(|e| e.to_string())?;
+    let public = latest.status() != reqwest::StatusCode::NOT_FOUND;
+    if public {
+        let latest = latest.error_for_status().map_err(|e| e.to_string())?;
+        if let Some((_, tag)) = latest.url().path().split_once("/releases/tag/") {
+            let base = format!("{releases}/download/{tag}");
+            if let Some(bytes) = get(c, &format!("{base}/{MANIFEST}"), "application/octet-stream", None).await? {
+                return Ok((bytes, FileSrc::Release { assets: ReleaseAssets::Public(base), token: None }));
+            }
+        }
+    }
+    let base = format!("{raw}/{owner}/{repo}/HEAD");
+    if let Some(bytes) = get(c, &format!("{base}/{MANIFEST}"), "*/*", None).await? {
+        return Ok((bytes, FileSrc::BaseUrl(base)));
+    }
+
+    // GitHub hides private repositories behind 404s. Do not probe the API
+    // for a known public repo, even if it has no plugin manifest.
+    let missing = format!("no {MANIFEST} found in {owner}/{repo} (latest release asset or default branch)");
+    if public {
+        return Err(missing);
+    }
+    let token = github_token().ok_or_else(|| {
+        format!("{missing} (private repo? sign in with `gh auth login` or set GH_TOKEN on the server)")
+    })?;
+    let root = format!("{api}/repos/{owner}/{repo}");
+    if let Some(rel) = get(c, &format!("{root}/releases/latest"), "application/vnd.github+json", Some(&token)).await? {
+        let rel: Value = serde_json::from_slice(&rel).map_err(|e| e.to_string())?;
+        let assets = ReleaseAssets::Private(rel["assets"].as_array().into_iter().flatten()
+            .filter_map(|a| Some((a["name"].as_str()?.to_string(), a["url"].as_str()?.to_string())))
+            .collect());
+        if let Some(url) = assets.url(MANIFEST) {
+            if let Some(bytes) = get(c, &url, "application/octet-stream", Some(&token)).await? {
+                return Ok((bytes, FileSrc::Release { assets, token: Some(token) }));
+            }
+        }
+    }
+    let bytes = get(c, &format!("{root}/contents/{MANIFEST}"), "application/vnd.github.raw", Some(&token))
+        .await?.ok_or(missing)?;
+    Ok((bytes, FileSrc::Branch { api: api.into(), owner: owner.into(), repo: repo.into(), token: Some(token) }))
 }
 
 /// Fetch the manifest for a source (see module docs for the order).
@@ -726,32 +794,7 @@ async fn fetch_manifest(source: &str) -> Result<(Manifest, FileSrc), String> {
         }
         Source::Repo { owner, repo } => {
             let c = client()?;
-            let token = github_token();
-            let tok = token.as_deref();
-            let mut found = None;
-            if let Some(rel) = get(&c, &format!("{api}/repos/{owner}/{repo}/releases/latest"), "application/vnd.github+json", tok).await? {
-                let rel: Value = serde_json::from_slice(&rel).map_err(|e| e.to_string())?;
-                let assets: Vec<(String, String)> = rel["assets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|a| Some((a["name"].as_str()?.to_string(), a["url"].as_str()?.to_string())))
-                    .collect();
-                if let Some((_, url)) = assets.iter().find(|(n, _)| n == MANIFEST) {
-                    if let Some(b) = get(&c, url, "application/octet-stream", tok).await? {
-                        found = Some((b, FileSrc::Release { assets: assets.clone(), token: token.clone() }));
-                    }
-                }
-            }
-            if found.is_none() {
-                if let Some(b) = get(&c, &format!("{api}/repos/{owner}/{repo}/contents/{MANIFEST}"), "application/vnd.github.raw", tok).await? {
-                    found = Some((b, FileSrc::Branch { api: api.clone(), owner: owner.clone(), repo: repo.clone(), token: token.clone() }));
-                }
-            }
-            found.ok_or_else(|| {
-                let hint = if tok.is_none() { " (private repo? sign in with `gh auth login` or set GH_TOKEN on the server)" } else { "" };
-                format!("no {MANIFEST} found in {owner}/{repo} (latest release asset or default branch){hint}")
-            })?
+            fetch_repo(&c, &api, &owner, &repo).await?
         }
     };
     let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("invalid {MANIFEST}: {e}"))?;
@@ -776,10 +819,7 @@ async fn fetch_files(m: &Manifest, src: &FileSrc) -> Result<Vec<(String, Vec<u8>
                 Some(b)
             }
             FileSrc::Release { assets, token } => {
-                let url = assets
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .map(|(_, u)| u.clone())
+                let url = assets.url(&name)
                     .ok_or_else(|| format!("the release has no asset named {name} (listed in {MANIFEST})"))?;
                 get_capped(&c, &url, "application/octet-stream", token.as_deref(), MAX_FILE).await?
             }
@@ -823,10 +863,7 @@ async fn fetch_bridge_binary(m: &Manifest, src: &FileSrc) -> Result<Option<(Stri
             let asset_name = b.binaries.get(&plat).ok_or_else(|| {
                 format!("this bridge plugin does not publish a binary for {plat}")
             })?;
-            let url = assets
-                .iter()
-                .find(|(n, _)| n == asset_name)
-                .map(|(_, u)| u.clone())
+            let url = assets.url(asset_name)
                 .ok_or_else(|| format!("release asset {asset_name} not found"))?;
             let bytes = get_binary(&url, asset_name, token.as_deref())
                 .await?
@@ -867,7 +904,7 @@ async fn fetch_mcp_binaries(m: &Manifest, src: &FileSrc) -> Result<Vec<(String, 
             FileSrc::Release { assets, token } => {
                 let asset = s.binaries.get(&plat)
                     .ok_or_else(|| format!("MCP server {}: no binary for platform {plat}", s.id))?;
-                let url = assets.iter().find(|(n, _)| n == asset).map(|(_, u)| u.clone())
+                let url = assets.url(asset)
                     .ok_or_else(|| format!("MCP server {}: release asset {asset} not found", s.id))?;
                 let bytes = get_binary(&url, asset, token.as_deref())
                     .await?
@@ -1727,6 +1764,55 @@ mod tests {
         assert!(!PANEL_CSP.contains("allow-same-origin") && !PANEL_CSP.contains("'self'") && !PANEL_CSP.contains("http"));
     }
 
+    #[tokio::test]
+    async fn public_downloads_skip_api_and_pin_release_assets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let manifest = json!({"id":"demo","name":"Demo","version":"1","icon":"demo.svg",
+                "mcpServers":[{"id":"demo","type":"stdio","binaries":{current_platform():"demo-bin"}}]}).to_string();
+            // A strict request sequence catches API probes (even failed ones),
+            // branch/release mixing, and credentials on public requests.
+            for (request, status, body) in [
+                ("HEAD /me/demo/releases/latest ", "302 Found\r\nLocation: /me/demo/releases/tag/v1", ""),
+                ("HEAD /me/demo/releases/tag/v1 ", "200 OK", ""),
+                ("GET /me/demo/releases/download/v1/vicuna-plugin.json ", "200 OK", manifest.as_str()),
+                ("GET /me/demo/releases/download/v1/demo.svg ", "200 OK", "<svg/>"),
+                ("GET /me/demo/releases/download/v1/demo-bin ", "200 OK", "binary"),
+                ("HEAD /me/theme/releases/latest ", "302 Found\r\nLocation: /me/theme/releases", ""),
+                ("HEAD /me/theme/releases ", "200 OK", ""),
+                ("GET /me/theme/HEAD/vicuna-plugin.json ", "200 OK", "{}"),
+                ("GET /me/theme/HEAD/demo.svg ", "200 OK", "<svg/>"),
+                ("HEAD /me/empty/releases/latest ", "302 Found\r\nLocation: /me/empty/releases/tag/v2", ""),
+                ("HEAD /me/empty/releases/tag/v2 ", "200 OK", ""),
+                ("GET /me/empty/releases/download/v2/vicuna-plugin.json ", "404 Not Found", ""),
+                ("GET /me/empty/HEAD/vicuna-plugin.json ", "404 Not Found", ""),
+                ("HEAD /me/denied/releases/latest ", "403 Forbidden", ""),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(request), "expected {request}, got {req}");
+                assert!(!req.to_ascii_lowercase().contains("authorization:"));
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let c = client().unwrap();
+        let (bytes, release) = fetch_repo(&c, &host, "me", "demo").await.unwrap();
+        let m: Manifest = serde_json::from_slice(&bytes).unwrap();
+        validate(&m).unwrap();
+        assert_eq!(fetch_files(&m, &release).await.unwrap()[0].1, b"<svg/>");
+        assert_eq!(fetch_binaries(&m, &release).await.unwrap()[0].1, b"binary");
+        let (_, branch) = fetch_repo(&c, &host, "me", "theme").await.unwrap();
+        assert_eq!(fetch_files(&m, &branch).await.unwrap()[0].1, b"<svg/>");
+        assert!(fetch_repo(&c, &host, "me", "empty").await.err().unwrap().ends_with("default branch)"));
+        assert!(fetch_repo(&c, &host, "me", "denied").await.err().unwrap().contains("403"));
+        server.await.unwrap();
+    }
+
     /// Install → list → upgrade → uninstall against a fake GitHub API (the
     /// manifest comes from the default-branch contents fallback).
     #[tokio::test]
@@ -1745,7 +1831,11 @@ mod tests {
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let v = v2.lock().unwrap().clone();
-                let (code, body) = if req.starts_with("GET /repos/me/nord/contents/vicuna-plugin.json") {
+                let private = req.starts_with("GET /repos/") || req.starts_with("GET /assets/");
+                let authenticated = req.to_ascii_lowercase().contains("authorization: bearer test");
+                let (code, body) = if private != authenticated {
+                    ("403 Forbidden", String::new())
+                } else if req.starts_with("GET /repos/me/nord/contents/vicuna-plugin.json") {
                     let mut m = serde_json::to_value(manifest()).unwrap();
                     m["version"] = json!(v);
                     m["panels"] = json!([{"id": "notes", "title": "Notes", "entry": "notes.html", "icon": "notes.svg"}]);
