@@ -179,6 +179,8 @@ export const DESKTOP_CMDS = new Set([
   "server_rename",
   "server_share_saved",
   "server_call",
+  "save_preview_image",
+  "open_preview_image",
   "server_download_dest",
   "server_download_chunk",
   "server_download_abort",
