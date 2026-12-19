@@ -179,6 +179,16 @@ pub async fn control(st: &Arc<BridgeState>, lead_id: &str, action: &str, args: &
 
 // ---------- reading sessions on another server ----------
 
+/// `list_sessions` with `server`: that server's Work sessions as text rows.
+pub async fn list(server: &str, disabled: &[String], include_archived: bool) -> Result<String, String> {
+    let entry = resolve_for(server, &servers::load(), disabled)?;
+    let rows = cli(&entry, "list", json!({})).await?;
+    let lines: Vec<String> = rows.as_array().into_iter().flatten()
+        .filter(|r| r["mode"] == "work" && (include_archived || r["archived"] != true))
+        .take(60).map(row_text).collect();
+    Ok(format!("Work sessions on {}:\n{}", entry.name, if lines.is_empty() { "(none)".into() } else { lines.join("\n") }))
+}
+
 /// `read_session` with `server`: the remote session's history, paged here
 /// (`offset`/`limit`/`tail`, `max_chars_per_message`, `plain`).
 pub async fn read(server: &str, disabled: &[String], session_id: &str, args: &Value) -> Result<String, String> {
