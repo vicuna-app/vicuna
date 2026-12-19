@@ -45,3 +45,22 @@ export function workTurnReconcileAction(s: WorkTurnReconcileInput): WorkTurnReco
   // land before settling from the server's persisted transcript.
   return s.previouslyMissing ? "settle" : "grace";
 }
+
+/** Drop a turn this window already hard-stopped from the server's
+ *  `work_agent_live` map. Double-Esc settles the UI at once, but the server
+ *  keeps reporting the turn live until the engine honors cancel (up to 20 s,
+ *  longer when the engine is wedged); the 5 s reattach pass then picked it
+ *  up again and the session looked like it continued by itself. Any state
+ *  other than the exact stopped turn (gone, or a newer turn) clears the
+ *  tombstone so nothing is hidden afterwards. */
+export function filterStoppedLiveTurns<T extends { turnId: string }>(
+  live: Record<string, T>,
+  stopped: Map<string, string>
+): Record<string, T> {
+  const out: Record<string, T> = { ...live };
+  for (const [sid, tid] of [...stopped]) {
+    if (out[sid]?.turnId === tid) delete out[sid];
+    else stopped.delete(sid);
+  }
+  return out;
+}

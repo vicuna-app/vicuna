@@ -57,7 +57,7 @@
   import { followUpSendsNow, parseSendNow, runningPlaceholder, queuedHint, queuedFromLabel, mergeQueued, type QueuedFrom } from "$lib/followUp";
   import { promptHistoryStepDir, historyCaretPos } from "$lib/promptHistory";
   import { formatToolCallHead, formatToolCallTail, formatToolResult, formatAskRecord, formatDisplayNote, listWorkTree, collectDropEntries, sanitizeRelPath, importWorkChunk, abortWorkImport, fileToBase64, stageUploadFile, renameWorkFile, deleteWorkFile, openWorkPathExternal, spawnTerm, writeTerm, resizeTerm, killTerm, completeMentionText, estimateWorkTokens, startWorkAgentTurn, stopWorkAgentTurn, workTurnLive, liveWorkTurns, liveWorkTurnsOrNull, attachWorkAgentTurn, attachWorkAgentSnapshot, queueWorkAgentMsg, removeWorkAgentMsg, answerWorkAgentAsk, ASK_LATER, workEngineInfo as fetchWorkEngineInfo, workAccountSupport, addWorkAccount, renameWorkAccount, removeWorkAccount, workSendGate, workReplyModel, listWorkModels, setWorkModel, selectWorkEngine, setWorkApproval, setWorkSendNow, sendWorkAgentNow, engineId, engineLabel, workEngineChoices, workEngineMenuItems, opencodeModelChoices, fetchWorkUsage, usageMeterTone, usageTabs, usageHoverRows, usageGaugeFrac, USAGE_POLL_INTERVAL_MS, formatUsageAge, isUsageStale, usagePollOrder, parseUsageCache, type WorkTreeEntry, type WorkAgentEvent, type WorkEngineInfo, type OpencodeModels, type WorkUsageReport } from "$lib/work";
-  import { workTurnReconcileAction } from "$lib/workReconcile";
+  import { workTurnReconcileAction, filterStoppedLiveTurns } from "$lib/workReconcile";
   import Tooltip from "$lib/Tooltip.svelte";
   import GitPanel from "$lib/GitPanel.svelte";
   import { baseEngineId, changesCliAccount, type WorkAccountInfo } from "$lib/workGate";
@@ -429,6 +429,10 @@
   /** backend turn id of each live Rust agent loop — needed for
    *  stop/steer/ask-answer routing while a turn runs */
   const workTurnIds = new Map<string, string>();
+  /** per session: the turn id this window hard-stopped (double-Esc settles
+   *  at once). Never reattach that turn while the server still reports it
+   *  live during the engine's cancel grace. */
+  const stoppedWorkTurns = new Map<string, string>();
   /** this window's server records Work turns itself (server_turns.rs): it
    *  writes their transcript, runs follow-ups and sends scheduled messages,
    *  so the window skips saving live turns and adopts the server's copy */
@@ -6392,6 +6396,8 @@
     const id = activeId;
     parkComposerFocus();
     if (id == null) return;
+    const turnId = workTurnIds.get(id);
+    if (turnId) stoppedWorkTurns.set(id, turnId);
     stopSession(id);
     workForceSettle.get(id)?.();
     unmarkStreaming(id);
@@ -6959,7 +6965,7 @@
       }
       return;
     }
-    const live = await liveWorkTurns();
+    const live = filterStoppedLiveTurns(await liveWorkTurns(), stoppedWorkTurns);
     for (const [id, t] of Object.entries(live)) {
       const c = chats.find((x) => x.id === id);
       if (!c || c.mode !== "work" || workTurnIds.has(id) || workRunningIds.includes(id)) continue;
@@ -6986,17 +6992,22 @@
     // running right away, before the list refresh and the attach
     const livePromise = liveWorkTurnsOrNull();
     const chatTurns = serverChatTurns ? reattachServerChatTurns() : Promise.resolve();
-    const live = await livePromise;
-    if (!live) {
+    const liveRaw = await livePromise;
+    if (!liveRaw) {
       // server/network temporarily unreachable: never reconcile against an
       // empty fallback or we would falsely settle still-running turns
       await chatTurns;
       return;
     }
+    const live = filterStoppedLiveTurns(liveRaw, stoppedWorkTurns);
     // Reconcile tracked Work turns against what the server reports live.
     // Settles turns whose `done` event was lost during laptop sleep, and
     // resyncs still-live turns whose channel hit a transport gap/reap.
     for (const [id, feed] of workTurnFeeds) {
+      // the user stopped this turn: the server no longer lists it as
+      // followable, but the window keeps its channel until `done` lands (or
+      // reconcileStoppedTurn clears it after the cancel grace)
+      if (workStopIds.has(id) && !live[id]) continue;
       feed.reconcile(live[id]?.turnId, { resyncIfLive: opts?.resync });
     }
     liveHintIds = Object.keys(live).filter((id) => !workRunningIds.includes(id));
@@ -7914,6 +7925,7 @@
       }
       replyRoute.bind(opts.attach.turnId);
       closeChannel = attachWorkAgentTurn(opts.attach.channel, (ev) => handleEvent(ev), { onGap: onChannelGap });
+      stoppedWorkTurns.delete(chat.id);
       workTurnIds.set(chat.id, opts.attach.turnId);
       // the agent was already waiting on an ask card when this window came
       if (snap?.pendingAsk) handleEvent(snap.pendingAsk);
@@ -7983,6 +7995,7 @@
     replyRoute.bind(agentTurn);
     currentAgentTurnId = agentTurn;
     if (isCurrentTurn()) {
+      stoppedWorkTurns.delete(chat.id);
       workTurnIds.set(chat.id, agentTurn);
     } else {
       // the session went away (deleted/stopped) while the turn was starting:

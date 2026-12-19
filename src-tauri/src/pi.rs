@@ -123,8 +123,9 @@ pub async fn engine_info() -> WorkEngineInfo {
 }
 
 // ---------- models (`pi --list-models`) ----------
-
-static MODELS: Mutex<Option<(PathBuf, Vec<OpencodeModel>)>> = Mutex::new(None);
+// Fetched fresh on every call (the picker re-asks on every open): a
+// process-lifetime cache hid newly released provider models until a
+// Vicuna restart, so there is deliberately no cache here.
 
 /// `pi --list-models` prints a table: `provider  model  context ...` with a
 /// header row. Ids become `provider/model` (what `--model` accepts).
@@ -147,11 +148,6 @@ pub fn parse_models_output(out: &str) -> Vec<OpencodeModel> {
 
 pub async fn list_models() -> Result<Vec<OpencodeModel>, String> {
     let cli = find_pi().ok_or_else(missing_message)?;
-    if let Some((p, cached)) = MODELS.lock().ok().and_then(|g| g.clone()) {
-        if p == cli {
-            return Ok(cached);
-        }
-    }
     let mut cmd = base_command(&cli);
     cmd.args(["--offline", "--list-models"]).stdin(std::process::Stdio::null());
     if let Some(h) = home_dir() {
@@ -168,9 +164,6 @@ pub async fn list_models() -> Result<Vec<OpencodeModel>, String> {
             "pi lists no models: add a provider (run `pi` and /login, or set an API key){}",
             if err.is_empty() { String::new() } else { format!(": {err}") }
         ));
-    }
-    if let Ok(mut g) = MODELS.lock() {
-        *g = Some((cli, models.clone()));
     }
     Ok(models)
 }

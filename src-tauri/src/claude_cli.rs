@@ -144,8 +144,9 @@ pub fn content_blocks(text: &str, images: &Option<Vec<String>>) -> Vec<Value> {
 }
 
 // ---------- models (from the CLI's initialize response) ----------
-
-static MODELS: Mutex<Option<(PathBuf, Vec<OpencodeModel>)>> = Mutex::new(None);
+// Fetched fresh on every call (the picker re-asks on every open): a
+// process-lifetime cache hid newly released provider models until a
+// Vicuna restart, so there is deliberately no cache here.
 
 /// `models` from the initialize control response, minus the "default"
 /// pseudo-entry (the picker has its own default row).
@@ -169,11 +170,6 @@ pub fn parse_models(init_response: &Value) -> Vec<OpencodeModel> {
 
 pub async fn list_models(engine: Engine) -> Result<Vec<OpencodeModel>, String> {
     let cli = crate::claude::find_claude().ok_or_else(|| engine.missing_message())?;
-    if let Some((p, cached)) = MODELS.lock().ok().and_then(|g| g.clone()) {
-        if engine == Engine::Claude && p == cli {
-            return Ok(cached);
-        }
-    }
     let home = crate::opencode::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let mut cmd = base_command(&cli, &home);
     if let Some((h, id)) = engine.cli_account() {
@@ -205,11 +201,6 @@ pub async fn list_models(engine: Engine) -> Result<Vec<OpencodeModel>, String> {
     let models = parse_models(&resp);
     if models.is_empty() {
         return Err("Claude Code reported no models (is it logged in? run `claude` once and /login)".into());
-    }
-    if engine == Engine::Claude {
-        if let Ok(mut g) = MODELS.lock() {
-            *g = Some((cli, models.clone()));
-        }
     }
     Ok(models)
 }

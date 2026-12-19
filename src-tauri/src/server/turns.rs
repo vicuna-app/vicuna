@@ -114,6 +114,27 @@ pub fn live_turn(st: &BridgeState, session_id: &str) -> Option<(String, Arc<Turn
     (!turn.done.load(Ordering::Relaxed)).then_some((tid, turn))
 }
 
+/// Whether a window may follow this turn (`work_agent_live` / `attach`):
+/// still running and not asked to stop. A stopped turn may keep winding
+/// down on the server (engine cancel grace, up to 20 s or longer when the
+/// engine is wedged); reattaching it made a hard-stopped session (double
+/// Esc) look like it carried on by itself with nothing coming.
+pub fn followable(turn: &TurnState) -> bool {
+    !turn.done.load(Ordering::Relaxed) && !turn.stop.load(Ordering::Relaxed)
+}
+
+/// The live turns windows can attach to, for `work_agent_live`.
+pub fn live_map(st: &BridgeState) -> serde_json::Value {
+    let live = st.session_turns.lock().map(|m| m.clone()).unwrap_or_default();
+    let mut out = serde_json::Map::new();
+    for (sid, (tid, ch, started_ms)) in live {
+        if st.agent.get_turn(&tid).is_some_and(|t| followable(&t)) {
+            out.insert(sid, json!({ "turnId": tid, "channel": ch, "startedMs": started_ms }));
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
 /// The final reply text of a turn that just ended, for bridges mirroring it.
 ///
 /// `turn.done` flips when the engine loop returns, which is independent of the
@@ -1136,8 +1157,9 @@ pub fn attach(st: &BridgeState, session_id: &str, lazy: bool, peek: bool) -> Val
     let Some((tid, ch, started)) = st.session_turns.lock().ok().and_then(|m| m.get(session_id).cloned()) else {
         return Value::Null;
     };
-    if st.agent.get_turn(&tid).is_none() {
-        return Value::Null;
+    match st.agent.get_turn(&tid) {
+        Some(turn) if followable(&turn) => {}
+        _ => return Value::Null,
     }
     let rs = st.recorders.lock().ok().and_then(|m| m.get(&ch).cloned());
     let mut out = if peek {
@@ -1756,6 +1778,21 @@ mod tests {
         });
         let reply = final_reply(&st, "chat", &tid).await;
         assert_eq!(reply, "Searching. Here are the headlines.");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_is_never_reported_live_or_attached() {
+        let (st, _rs, turn, dir) = recording().await;
+        // running: listed and attachable
+        assert_eq!(live_map(&st)["chat"]["channel"], "channel");
+        assert!(!attach(&st, "chat", false, false).is_null());
+        // Stop pressed: the engine is still winding down (not done), but a
+        // window must not reattach it and make the session look running again
+        crate::work_agent::agent_stop(&turn);
+        assert!(live_map(&st).get("chat").is_none());
+        assert!(attach(&st, "chat", false, false).is_null());
+        assert!(attach(&st, "chat", false, true).is_null());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

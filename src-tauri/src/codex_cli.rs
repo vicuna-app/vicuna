@@ -43,7 +43,9 @@ use crate::work_agent::{emit_ev, TurnState, WorkAgentEvent};
 use crate::work_engine::Engine;
 use crate::ChatMessage;
 
-const INIT_TIMEOUT: Duration = Duration::from_secs(60);
+// a machine under memory/disk pressure (swap thrash, a parallel compiler)
+// can take well past a minute just to start `codex app-server`
+const INIT_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_GRACE: Duration = Duration::from_secs(20);
 const OUTPUT_CAP: usize = 32 * 1024;
@@ -94,6 +96,10 @@ struct Server {
 
 impl Server {
     async fn start(engine: Engine, cli: &Path, cwd: &Path) -> Result<Server, String> {
+        Self::start_with_timeout(engine, cli, cwd, INIT_TIMEOUT).await
+    }
+
+    async fn start_with_timeout(engine: Engine, cli: &Path, cwd: &Path, init_timeout: Duration) -> Result<Server, String> {
         let mut cmd = base_command(cli, cwd);
         if let Some((h, id)) = engine.cli_account() {
             h.configure(id, &mut cmd)?;
@@ -132,7 +138,13 @@ impl Server {
         tokio::spawn(read_loop(BufReader::new(stdout), pending.clone(), ev_tx));
         let mut s = Server { child, writer, pending, next_id: 1, events, err_tail };
         let info = json!({ "clientInfo": { "name": "vicuna", "title": "Vicuna", "version": env!("CARGO_PKG_VERSION") } });
-        s.request_timeout("initialize", info, INIT_TIMEOUT).await?;
+        if let Err(e) = s.request_timeout("initialize", info, init_timeout).await {
+            // never leave a half-initialized process behind (the timer error
+            // carries its stderr tail, which is all we have to go on)
+            let _ = s.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), s.child.wait()).await;
+            return Err(e);
+        }
         s.notify("initialized", json!({}));
         Ok(s)
     }
@@ -167,7 +179,11 @@ impl Server {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(self.exited_message(&format!("codex app-server exited during {method}"))),
-            Err(_) => Err(format!("codex app-server did not answer {method} in time")),
+            Err(_) => {
+                let tail = self.stderr_tail();
+                let base = format!("codex app-server did not answer {method} in time");
+                Err(if tail.is_empty() { base } else { format!("{base}:\n{tail}") })
+            }
         }
     }
 
@@ -226,8 +242,10 @@ async fn read_loop(
 }
 
 // ---------- models (model/list; nothing billed) ----------
-
-static MODELS: Mutex<Option<(PathBuf, Vec<OpencodeModel>)>> = Mutex::new(None);
+// Fetched fresh on every call (the picker re-asks on every open): a
+// process-lifetime cache hid newly released OpenAI models (e.g.
+// gpt-6.3-astra) until a Vicuna restart, so there is deliberately
+// no cache here — `codex app-server`'s list is the live source.
 
 /// `model/list` pages -> picker rows (hidden models left out).
 pub fn parse_models(pages: &[Value]) -> Vec<OpencodeModel> {
@@ -253,11 +271,6 @@ pub fn parse_models(pages: &[Value]) -> Vec<OpencodeModel> {
 
 pub async fn list_models(engine: Engine) -> Result<Vec<OpencodeModel>, String> {
     let cli = crate::codex::find_codex().ok_or_else(|| engine.missing_message())?;
-    if let Some((p, cached)) = MODELS.lock().ok().and_then(|g| g.clone()) {
-        if engine == Engine::Codex && p == cli {
-            return Ok(cached);
-        }
-    }
     let home = crate::opencode::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let mut server = Server::start(engine, &cli, &home).await?;
     let mut pages = Vec::new();
@@ -274,11 +287,6 @@ pub async fn list_models(engine: Engine) -> Result<Vec<OpencodeModel>, String> {
     let models = parse_models(&pages);
     if models.is_empty() {
         return Err("Codex reported no models (is it logged in? run `codex login` in a terminal)".into());
-    }
-    if engine == Engine::Codex {
-        if let Ok(mut g) = MODELS.lock() {
-            *g = Some((cli, models.clone()));
-        }
     }
     Ok(models)
 }
@@ -794,7 +802,22 @@ pub async fn run_turn_inner(
         base_text
     );
 
-    let mut server = Server::start(engine, &cli, Path::new(workspace)).await.map_err(|e| acp::friendly_prompt_error(engine, e))?;
+    // initialize can take a long time on a loaded machine: poll Stop while
+    // waiting so a hard-stopped turn doesn't hold the session for the whole
+    // init timeout after its window already settled
+    let mut start = Box::pin(Server::start(engine, &cli, Path::new(workspace)));
+    let mut start_tick = crate::work_agent::stop_check_interval();
+    let mut server = loop {
+        tokio::select! {
+            res = &mut start => break res.map_err(|e| acp::friendly_prompt_error(engine, e))?,
+            _ = start_tick.tick() => {
+                if stop.load(Ordering::Relaxed) {
+                    emit_ev(on_event, stop, WorkAgentEvent::Done { stopped: true });
+                    return Ok(());
+                }
+            }
+        }
+    };
     let config = user_config(&mut server, workspace).await;
     let params = thread_params(workspace, crate::work_engine::approval_ask(), config.as_ref(), picked.as_deref(), &mcp);
 
@@ -1023,6 +1046,93 @@ mod tests {
         let m: Vec<_> = parse_models(&[page]).into_iter().map(|m| (m.id, m.name)).collect();
         assert_eq!(m, vec![("gpt-6.1-sol".into(), Some("GPT-6.1-Sol".into())), ("gpt-6-luna".into(), Some("GPT-6-Luna".into()))]);
         assert!(parse_models(&[json!({})]).is_empty());
+    }
+
+    /// The picker re-asks on every open; a process-lifetime cache hid newly
+    /// released OpenAI models (e.g. gpt-6.3-astra) until a Vicuna restart.
+    /// The fake CLI's list changes between calls: the second call must see it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn model_list_is_refetched_on_every_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vicuna-codex-models-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("codex");
+        std::fs::write(&script, concat!(
+            "#!/usr/bin/env python3\n",
+            "import json, os, sys\n",
+            "if '--version' in sys.argv:\n    print('codex-cli 0.166.0'); sys.exit(0)\n",
+            "here = os.path.dirname(os.path.abspath(__file__))\n",
+            "for line in sys.stdin:\n",
+            "    try: m = json.loads(line)\n",
+            "    except Exception: continue\n",
+            "    if 'id' not in m: continue\n",
+            "    if m.get('method') == 'initialize':\n",
+            "        print(json.dumps({'id': m['id'], 'result': {}}), flush=True)\n",
+            "    elif m.get('method') == 'model/list':\n",
+            "        data = json.load(open(os.path.join(here, 'models.json')))\n",
+            "        print(json.dumps({'id': m['id'], 'result': {'data': data, 'nextCursor': None}}), flush=True)\n",
+        )).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let put = |ids: &[&str]| {
+            let data: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "model": id, "displayName": id.to_uppercase(), "hidden": false })).collect();
+            std::fs::write(dir.join("models.json"), Value::Array(data).to_string()).unwrap();
+        };
+        put(&["gpt-6.2-sol"]);
+        unsafe { std::env::set_var(crate::codex::BIN_ENV, &script) };
+        let first = list_models(Engine::Codex).await;
+        put(&["gpt-6.3-astra", "gpt-6.2-sol"]);
+        let second = list_models(Engine::Codex).await;
+        unsafe { std::env::remove_var(crate::codex::BIN_ENV) };
+        let _ = std::fs::remove_dir_all(&dir);
+        let ids = |r: &Result<Vec<OpencodeModel>, String>| -> Result<Vec<String>, String> {
+            r.clone().map(|m| m.iter().map(|x| x.id.clone()).collect())
+        };
+        assert_eq!(ids(&first), Ok(vec!["gpt-6.2-sol".to_string()]));
+        assert_eq!(
+            ids(&second),
+            Ok(vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]),
+            "every picker open refetches model/list: new models appear without a restart"
+        );
+    }
+
+    /// A loaded Deck spent >60 s just starting `codex app-server`: the
+    /// timeout now says what codex printed on stderr and kills the process
+    /// instead of leaving a half-initialized child behind.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn initialize_timeout_reports_stderr_and_kills_the_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vicuna-codex-init-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("codex");
+        std::fs::write(&script, concat!(
+            "#!/bin/sh\n",
+            "if [ \"$1\" = \"--version\" ]; then echo codex-cli 0.166.0; exit 0; fi\n",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\n",
+            "echo \"initializing under heavy load\" >&2\n",
+            "sleep 30\n",
+        )).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = Server::start_with_timeout(Engine::Codex, &script, &dir, Duration::from_millis(1000)).await;
+        let err = match res {
+            Ok(_) => panic!("a silent initialize must time out"),
+            Err(e) => e,
+        };
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("codex app-server did not answer initialize in time"), "{err}");
+        assert!(err.contains("initializing under heavy load"), "stderr tail is attached to the timeout: {err}");
+        assert!(!alive, "the timed-out codex process was killed and reaped");
     }
 
     #[test]
