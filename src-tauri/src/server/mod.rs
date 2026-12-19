@@ -740,6 +740,15 @@ async fn dispatch(
             crate::term_kill_logic(&st.terms, &id)?;
             Ok(serde_json::Value::Null)
         }
+        // ----- servers saved on THIS machine (remote-session targets) -----
+        // Token-free list; the add takes a token over this authed route and
+        // never echoes or logs it.
+        "saved_servers_list" => Ok(serde_json::json!(crate::servers::list())),
+        "saved_servers_add" => {
+            let name = args.get("name").and_then(|v| v.as_str());
+            crate::servers::add_saved(&s("url")?, name, &s("token")?)?;
+            Ok(serde_json::json!(crate::servers::list()))
+        }
         // ----- server mode (desktop "Connect to server") -----
         "server_info" => {
             let default_workspace = match st.db.as_ref() {
@@ -1739,6 +1748,8 @@ pub const API_ACTIONS: &[&str] = &[
     "schedule_list",
     "schedule_put",
     "schedule_remove",
+    "saved_servers_add",
+    "saved_servers_list",
     "server_info",
     "port_expose",
     "server_read_attachment",

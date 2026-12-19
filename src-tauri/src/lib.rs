@@ -218,6 +218,7 @@ pub fn run() {
             tauri_commands::server_touch,
             tauri_commands::server_remove,
             tauri_commands::server_rename,
+            tauri_commands::server_share_saved,
             tauri_commands::server_call,
             tauri_commands::server_download_dest,
             tauri_commands::server_download_chunk,

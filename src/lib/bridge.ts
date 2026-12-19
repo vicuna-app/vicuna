@@ -177,6 +177,7 @@ export const DESKTOP_CMDS = new Set([
   "server_touch",
   "server_remove",
   "server_rename",
+  "server_share_saved",
   "server_call",
   "server_download_dest",
   "server_download_chunk",
@@ -539,6 +540,18 @@ export async function removeServer(id: string): Promise<void> {
 export async function renameServer(id: string, name: string): Promise<ServerInfo> {
   const { invoke } = await import("@tauri-apps/api/core");
   return await invoke<ServerInfo>("server_rename", { id, name });
+}
+
+/** Servers saved on the active backend (where sessions run). Token-free. */
+export async function listBackendSavedServers(): Promise<ServerInfo[]> {
+  return (await invokeOrBridge<ServerInfo[]>("saved_servers_list", {})) ?? [];
+}
+
+/** Copy one of this app's saved servers (token included, Rust-side only) to
+ *  remote server `targetId`. Returns that server's token-free list. */
+export async function shareSavedServer(targetId: string, sourceId: string): Promise<ServerInfo[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return (await invoke<ServerInfo[]>("server_share_saved", { targetId, sourceId })) ?? [];
 }
 
 /** One cross-host search hit, shaped for the Cmd+P palette (no message bodies). */
