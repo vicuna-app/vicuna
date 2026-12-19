@@ -755,6 +755,24 @@ async fn session_permission_in(pool: &sqlx::SqlitePool, id: &str, name: &str) ->
     effective_permission(&extra, name)
 }
 
+/// Saved-server ids the session switched off for remote calls.
+pub(crate) async fn session_disabled_servers(id: &str) -> Vec<String> {
+    let Ok(pool) = db_pool().await else { return Vec::new() };
+    let Ok(Some(row)) = sqlx::query("SELECT extra FROM chats WHERE id = ?").bind(id).fetch_optional(&pool).await else {
+        return Vec::new();
+    };
+    let extra = row.try_get::<Option<String>, _>("extra").ok().flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    crate::server::remote_lead::disabled_ids(&extra)
+}
+
+async fn caller_disabled_servers(target: Option<&Target>) -> Vec<String> {
+    match target.and_then(|t| t.session_id.as_deref()) {
+        Some(id) => session_disabled_servers(id).await,
+        None => Vec::new(),
+    }
+}
+
 async fn may_remote(session_id: &Option<String>) -> bool {
     let Some(id) = session_id.as_deref() else { return false };
     let Ok(pool) = db_pool().await else { return false };
@@ -1004,7 +1022,7 @@ async fn read_attachment(target: Option<&Target>, args: &Value) -> Value {
         let Some(id) = requested else {
             return text_result("`session_id` is required with `server` (find it with search_sessions or manage_sessions list on that server).", true);
         };
-        match crate::server::remote_lead::read_attachment(&server, &id, &which).await {
+        match crate::server::remote_lead::read_attachment(&server, &caller_disabled_servers(target).await, &id, &which).await {
             Ok(a) => (a, format!("Session {id} on server {server}")),
             Err(e) => return text_result(&e, true),
         }
@@ -1705,7 +1723,7 @@ async fn read_session(target: Option<&Target>, args: &Value) -> Value {
         let Some(id) = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return text_result("`session_id` is required with `server` (find it with search_sessions or manage_sessions list on that server).", true);
         };
-        return match crate::server::remote_lead::read(&server, id, args).await {
+        return match crate::server::remote_lead::read(&server, &caller_disabled_servers(target).await, id, args).await {
             Ok(t) => text_result(&t, false),
             Err(e) => text_result(&e, true),
         };
@@ -1776,7 +1794,7 @@ async fn search_sessions(target: Option<&Target>, args: &Value) -> Value {
         let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
         if q.is_empty() { return text_result("`query` is required.", true); }
         let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(10);
-        return match crate::server::remote_lead::search(&server, q, limit).await {
+        return match crate::server::remote_lead::search(&server, &caller_disabled_servers(target).await, q, limit).await {
             Ok(t) => text_result(&t, false),
             Err(e) => text_result(&e, true),
         };

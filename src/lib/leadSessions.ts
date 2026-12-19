@@ -70,7 +70,7 @@ export interface ChatExtra extends McpSelection {
   leadId?: string | null;
   pinned?: boolean;
   archived?: boolean;
-  permissions?: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number };
+  permissions?: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number; servers?: Record<string, boolean> };
 }
 
 export const DEFAULT_REPORT_HOPS = 5;

@@ -83,7 +83,7 @@
   import GotoPaletteModal from "$lib/GotoPaletteModal.svelte";
   import ScheduleModals from "$lib/ScheduleModals.svelte";
   import McpPopup from "$lib/McpPopup.svelte";
-  import { getWorkspaceDefaults, hasWorkspace, savePermissionDefaults, savePermissionWorkspaceDefaults, saveSkillWorkspaceDefaults, type PermissionDefaults, type WorkspaceDefaults } from "$lib/workspaceDefaults";
+  import { getWorkspaceDefaults, hasWorkspace, savePermissionDefaults, savePermissionWorkspaceDefaults, saveSkillWorkspaceDefaults, serversOff, type PermissionDefaults, type WorkspaceDefaults } from "$lib/workspaceDefaults";
   import ServerMenu from "$lib/ServerMenu.svelte";
   import SidebarSessionItem from "$lib/SidebarSessionItem.svelte";
   import SessionContextMenu from "$lib/SessionContextMenu.svelte";
@@ -3528,12 +3528,14 @@
     });
     return () => window.removeEventListener("keydown", onEscape, true);
   });
-  async function setSessionPermission(key: "read" | "message" | "remote" | "reportHops", value: boolean | number) {
+  async function setSessionPermission(key: "read" | "message" | "remote" | "reportHops" | "servers", value: boolean | number | Record<string, boolean>) {
     const id = permissionsFor;
     if (!id || permissionBusy) return;
     if (id === HOME_PERMS) {
       // the empty starter: a draft applied when the first send creates the session
-      homePermissions = { ...homePermissions, [key]: value };
+      homePermissions = key === "servers"
+        ? { ...homePermissions, servers: { ...homePermDefaults.servers, ...homePermissions?.servers, ...(value as Record<string, boolean>) } }
+        : { ...homePermissions, [key]: value };
       return;
     }
     if (!serverPersist) {
@@ -3584,7 +3586,7 @@
     const c = id === HOME_PERMS ? homePermChat : chats.find((x) => x.id === id);
     if (!c) return null;
     const p = sessionPermissions(c);
-    return { read: p.read, message: c.permissions?.message ?? false, remote: p.remote, reportHops: p.reportHops };
+    return { read: p.read, message: c.permissions?.message ?? false, remote: p.remote, reportHops: p.reportHops, servers: serversOff(c.permissions?.servers) ?? {} };
   }
   async function setPermissionsAsDefault() {
     const snap = permissionsFor ? permissionSnapshot(permissionsFor) : null;

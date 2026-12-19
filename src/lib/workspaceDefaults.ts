@@ -8,7 +8,13 @@ export interface WorkspaceDefaults {
   permissions?: PermissionDefaults;
 }
 
-export interface PermissionDefaults { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number }
+export interface PermissionDefaults { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number; servers?: Record<string, boolean> }
+
+/** Saved-server switches worth storing: only the ones turned off (on is the default). */
+export function serversOff(servers?: Record<string, boolean>): Record<string, boolean> | undefined {
+  const off = Object.entries(servers ?? {}).filter(([, on]) => on === false);
+  return off.length ? Object.fromEntries(off.map(([id]) => [id, false])) : undefined;
+}
 
 // same rule as sidebar.ts isNoWorkspacePath (kept import-free for node tests)
 const SCRATCH = /\/vicuna\/scratch\/[A-Za-z0-9_-]{1,64}$/;

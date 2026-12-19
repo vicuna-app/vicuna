@@ -250,6 +250,20 @@ pub async fn dispatch(st: &Arc<BridgeState>, cmd: &str, args: &Value) -> Result<
                         extra["permissions"][k] = json!(b);
                     }
                 }
+                // per-server switches: only `false` is stored (on = default)
+                if let Some(m) = p.get("servers").and_then(Value::as_object) {
+                    for (sid, v) in m {
+                        let Some(on) = v.as_bool() else { continue };
+                        if !extra["permissions"]["servers"].is_object() {
+                            extra["permissions"]["servers"] = json!({});
+                        }
+                        let o = extra["permissions"]["servers"].as_object_mut().unwrap();
+                        if on { o.remove(sid); } else { o.insert(sid.clone(), json!(false)); }
+                    }
+                    if extra["permissions"]["servers"].as_object().is_some_and(|o| o.is_empty()) {
+                        extra["permissions"].as_object_mut().unwrap().remove("servers");
+                    }
+                }
                 if let Some(n) = p.get("reportHops").and_then(Value::as_u64) {
                     extra["permissions"]["reportHops"] = json!(n.min(crate::vicuna_mcp::MAX_REPORT_HOPS as u64));
                 }

@@ -124,6 +124,12 @@ pub(crate) fn sanitize_permissions(raw: &serde_json::Value) -> serde_json::Map<S
             out.insert(k.into(), b.into());
         }
     }
+    let off: serde_json::Map<String, serde_json::Value> = raw.get("servers").and_then(serde_json::Value::as_object).into_iter().flatten()
+        .filter(|(k, v)| v.as_bool() == Some(false) && !k.is_empty() && k.len() <= 128)
+        .map(|(k, _)| (k.clone(), false.into())).collect();
+    if !off.is_empty() {
+        out.insert("servers".into(), off.into());
+    }
     if let Some(n) = raw.get("reportHops").and_then(serde_json::Value::as_u64) {
         let n = n.min(crate::vicuna_mcp::MAX_REPORT_HOPS as u64);
         if n != crate::vicuna_mcp::DEFAULT_REPORT_HOPS as u64 {
@@ -164,7 +170,7 @@ pub(crate) fn permission_defaults_in(path: &Path, workspace: Option<&str>) -> se
     let mut map = global_permissions_in(path);
     if let Some(ws) = get_in(path, workspace).permissions {
         // a workspace entry is a full snapshot: drop global keys it reset
-        map.retain(|k, _| !["read", "message", "remote", "reportHops"].contains(&k.as_str()));
+        map.retain(|k, _| !["read", "message", "remote", "reportHops", "servers"].contains(&k.as_str()));
         map.extend(ws);
     }
     map
@@ -221,6 +227,10 @@ mod tests {
         assert_eq!(serde_json::Value::Object(permission_defaults_in(&path, Some("/w/b"))), serde_json::json!({"remote": true}));
         update_in(&path, "/w/b", |e| e.permissions = Some(sanitize_permissions(&serde_json::json!({"read": false, "remote": false, "reportHops": 99})))).unwrap();
         assert_eq!(serde_json::Value::Object(permission_defaults_in(&path, Some("/w/b/"))), serde_json::json!({"read": false, "reportHops": 50}));
+        // per-server switches: only `false` entries are kept
+        let g = sanitize_permissions(&serde_json::json!({"servers": {"a": false, "b": true, "c": "x"}}));
+        assert_eq!(serde_json::Value::Object(g), serde_json::json!({"servers": {"a": false}}));
+        assert!(sanitize_permissions(&serde_json::json!({"servers": {"b": true}})).is_empty());
         set_global_permissions_in(&path, &serde_json::json!({})).unwrap();
         update_in(&path, "/w/b", |e| e.permissions = None).unwrap();
         assert!(read(&path).workspaces.is_empty());
