@@ -40,3 +40,14 @@ test("sidebar menu exposes the permissions modal and both toggles", async () => 
   assert.ok(app.includes('window.addEventListener("keydown", onEscape, true)'));
   assert.ok(app.includes("[data-testid=\"permission-read\"]')?.focus()"));
 });
+
+test("per-server switches survive a parse/save round trip", () => {
+  const raw = JSON.parse(chatExtraJson({ permissions: { remote: true, servers: { deck: false, vps: true } } } as any)!);
+  // only "off" is kept (on is the default); it must not be dropped, or the
+  // switch flips back on every time the session is re-read from the server
+  const parsed = parseChatExtra(raw);
+  assert.deepEqual(parsed, { permissions: { remote: true, servers: { deck: false } } });
+  assert.deepEqual(parseChatExtra(JSON.parse(chatExtraJson(parsed)!)), parsed);
+  assert.deepEqual(parseChatExtra({ permissions: { servers: { a: true, b: "no" } } }), {});
+  assert.deepEqual(parseChatExtra({ permissions: { servers: ["x"] } }), {});
+});

@@ -125,12 +125,19 @@ export function parseChatExtra(raw: unknown): ChatExtra {
   if (o.pinned === true) out.pinned = true;
   if (o.archived === true) out.archived = true;
   if (o.permissions && typeof o.permissions === "object") {
-    const permissions: { read?: boolean; message?: boolean; remote?: boolean; reportHops?: number } = {};
+    const permissions: NonNullable<ChatExtra["permissions"]> = {};
     if (typeof o.permissions.read === "boolean") permissions.read = o.permissions.read;
     if (typeof o.permissions.message === "boolean") permissions.message = o.permissions.message;
     if (typeof o.permissions.remote === "boolean") permissions.remote = o.permissions.remote;
     const hops = clampReportHops(o.permissions.reportHops);
     if (hops !== undefined) permissions.reportHops = hops;
+    // per-server switches: only "off" is stored (on is the default). Dropping
+    // this made every switch flip back on after the session was re-read.
+    const sv = o.permissions.servers;
+    if (sv && typeof sv === "object" && !Array.isArray(sv)) {
+      const off = Object.keys(sv).filter((k) => sv[k] === false && k.length > 0 && k.length <= 128);
+      if (off.length) permissions.servers = Object.fromEntries(off.map((k) => [k, false]));
+    }
     if (Object.keys(permissions).length) out.permissions = permissions;
   }
   if (o.mcpEnabled && typeof o.mcpEnabled === "object" && !Array.isArray(o.mcpEnabled)) {
