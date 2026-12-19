@@ -4046,7 +4046,59 @@
 
   // fullscreen image viewer (composer thumbnails + in-thread pictures)
   let lightboxSrc = $state<string | null>(null);
+  let savingImage = $state(false);
+  let imageActionStatus = $state("");
+
+  async function openPreviewWindow() {
+    const src = lightboxSrc;
+    if (!src) return;
+    imageActionStatus = "";
+    try {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("open_preview_image", { src });
+      } else {
+        const tab = window.open("about:blank", "_blank");
+        if (!tab) throw new Error("Allow pop-ups to open this image.");
+        tab.opener = null;
+        tab.document.title = "Image — Vicuna";
+        const img = tab.document.createElement("img");
+        img.src = src;
+        img.style.cssText = "width:100%; height:100vh; object-fit:contain";
+        tab.document.body.style.cssText = "margin:0; background:#171717";
+        tab.document.body.append(img);
+      }
+    } catch (e) {
+      if (lightboxSrc === src) imageActionStatus = `Couldn’t open image — ${String(e)}`;
+    }
+  }
+
+  async function savePreviewImage() {
+    const src = lightboxSrc;
+    if (!src || savingImage) return;
+    savingImage = true;
+    imageActionStatus = "";
+    try {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const saved = await invoke<boolean>("save_preview_image", { src });
+        if (saved && lightboxSrc === src) imageActionStatus = "Image saved";
+      } else {
+        const link = document.createElement("a");
+        link.href = src;
+        const ext = /^data:image\/(png|jpeg|gif|webp);/.exec(src)?.[1];
+        link.download = ext ? `image.${ext === "jpeg" ? "jpg" : ext}` : "image";
+        link.click();
+      }
+    } catch (e) {
+      if (lightboxSrc === src) imageActionStatus = `Couldn’t save image — ${String(e)}`;
+    } finally {
+      savingImage = false;
+    }
+  }
+
   function openLightbox(src: string) {
+    imageActionStatus = "";
     if (!isImageRef(src)) {
       lightboxSrc = src;
       return;
@@ -10318,6 +10370,13 @@
   >
     <img src={lightboxSrc} alt="" />
   </button>
+  <div class="lightbox-actions">
+    <span role="status">{imageActionStatus}</span>
+    <button onclick={openPreviewWindow}>Open in new window</button>
+    <button disabled={savingImage} onclick={savePreviewImage}>
+      {savingImage ? "Saving…" : "Save image…"}
+    </button>
+  </div>
 {/if}
 {#if folderPicker}
   <FolderPickerModal
@@ -10956,6 +11015,11 @@
   .msg-images.assistant-images { margin-top: 10px; margin-bottom: 2px; }
   .msg-images :global(img) { display: block; max-width: min(100%, 320px); max-height: 220px; border-radius: 12px; }
   .lightbox-backdrop { position: fixed; inset: 0; z-index: 60; border: none; padding: 24px; box-sizing: border-box; background: rgba(0, 0, 0, 0.85); cursor: zoom-out; display: flex; align-items: center; justify-content: center; }
+  .lightbox-actions { position: fixed; top: 16px; right: 16px; z-index: 61; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: calc(100vw - 32px); color: white; background: #171717ed; border-radius: 10px; box-shadow: 0 2px 12px #0004; }
+  .lightbox-actions span:empty { display: none; }
+  .lightbox-actions span { padding-left: 14px; overflow-wrap: anywhere; }
+  .lightbox-actions button { padding: 10px 16px; border: 1px solid #ffffff50; border-radius: inherit; color: inherit; background: transparent; white-space: nowrap; cursor: pointer; }
+  .lightbox-actions button:hover { background: #ffffff20; }
   .lightbox-backdrop img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 12px; }
   /* The leading .spacer right-aligns the row; flex-start (not flex-end) keeps
    * any overflow on the right instead of spilling the + / tool buttons out of

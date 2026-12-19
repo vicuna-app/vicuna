@@ -123,6 +123,64 @@ pub(crate) use app_shell::install_app_menu;
 #[cfg(feature = "desktop")]
 pub(crate) use app_shell::{request_quit, AppQuitState, ScheduleState, TrayState, ZoomState};
 
+// Keep the destination local to the desktop, even for a remote chat.
+#[cfg(feature = "desktop")]
+fn preview_image(src: &str) -> Result<(Vec<u8>, &'static str), String> {
+    use base64::Engine;
+
+    let (_, payload) = src.split_once(";base64,").ok_or("Invalid image data")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| e.to_string())?;
+    let ext = match attachments::sniff_image_mime(&bytes) {
+        Some("image/jpeg") => "jpg",
+        Some("image/png") => "png",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => return Err("Unsupported image format".into()),
+    };
+    Ok((bytes, ext))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn open_preview_image(app: tauri::AppHandle, src: String) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (bytes, _) = preview_image(&src)?;
+    let mime = attachments::sniff_image_mime(&bytes).ok_or("Invalid image")?;
+    let payload = src.split_once(";base64,").ok_or("Invalid image")?.1;
+    // Only the validated base64 alphabet and a sniffed MIME type enter the script.
+    let script = format!(
+        "if (location.pathname === '/image-preview.html') addEventListener('DOMContentLoaded', () => document.images[0].src = 'data:{mime};base64,{payload}', {{once:true}});"
+    );
+    let label = format!("image-preview-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("image-preview.html".into()))
+        .title("Image — Vicuna")
+        .inner_size(960.0, 720.0)
+        .initialization_script(script)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn save_preview_image(app: tauri::AppHandle, src: String) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (bytes, ext) = preview_image(&src)?;
+    let Some(file) = app.dialog().file()
+        .set_file_name(format!("image.{ext}"))
+        .add_filter("Image", &[ext])
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -170,6 +228,8 @@ pub fn run() {
             factor: Mutex::new(1.0),
         })
         .invoke_handler(tauri::generate_handler![
+            save_preview_image,
+            open_preview_image,
             tauri_commands::greet,
             tauri_commands::chats_save,
             ollama::ollama_list_models,

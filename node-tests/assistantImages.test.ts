@@ -25,3 +25,13 @@ test("assistant bubbles render m.images below the answer with the lightbox", () 
   assert.ok(i > answer && i - answer < 800, "strip sits right after the answer");
   assert.match(app.slice(i, i + 500), /openLightbox\(img\)/);
 });
+
+test("fullscreen images offer local desktop save and open actions, including in remote chats", () => {
+  const viewer = app.slice(app.indexOf('{#if lightboxSrc}'), app.indexOf('{#if folderPicker}', app.indexOf('{#if lightboxSrc}')));
+  const actions = app.slice(app.indexOf("async function openPreviewWindow"), app.indexOf("function openLightbox"));
+  assert.match(viewer, /onclick=\{openPreviewWindow\}/);
+  assert.match(viewer, /onclick=\{savePreviewImage\}/);
+  assert.match(actions, /invoke\("open_preview_image", \{ src \}\)/);
+  assert.match(actions, /invoke<boolean>\("save_preview_image", \{ src \}\)/);
+  assert.doesNotMatch(actions, /invokeOrBridge|!onServer/);
+});
