@@ -92,6 +92,7 @@ fn chat_message(v: &Value) -> Option<ChatMessage> {
 }
 
 pub struct LaunchParams {
+    pub remote_client: bool,
     pub uuid: String,
     pub engine: Engine,
     pub model: Option<String>,
@@ -274,6 +275,7 @@ pub async fn launch(st: &Arc<BridgeState>, p: LaunchParams) -> Result<String, St
         _ => None,
     }.or(p.skills_enabled).unwrap_or_else(|| crate::workspace_defaults::skill_defaults(Some(&p.workspace)));
     let turn = Arc::new(TurnState::new().with_skills(skills_enabled));
+    turn.remote_client.store(p.remote_client, Ordering::Relaxed);
     turn.lead.store(p.lead, Ordering::Relaxed);
     let turn_id = st.agent.next_turn(turn.clone());
     let resources = st.resource_dir.clone().or_else(crate::server::test_resource_dir);
@@ -626,6 +628,7 @@ async fn sender_of(st: &BridgeState, id: &str) -> Value {
 pub async fn deliver(st: &Arc<BridgeState>, chat_id: &str, msg: Value) -> Result<(), String> {
     if let Some((tid, turn)) = live_turn(st, chat_id) {
         let m = chat_message(&msg).ok_or("bad message")?;
+        turn.remote_client.store(true, Ordering::Relaxed);
         return queue_into(st, &tid, &turn, uuid(), m, None);
     }
     start_server_turn(st, chat_id, vec![msg], None).await.map(|_| ())
@@ -753,6 +756,7 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
         st,
         LaunchParams {
             uuid: uuid(),
+            remote_client: true, // messaging bridges and other headless deliveries
             engine,
             model: Some(pick.unwrap_or_default()),
             workspace,

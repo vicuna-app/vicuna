@@ -6772,6 +6772,16 @@
   }
 
   let wsMenuOpen = $state(false);
+  let wsQuery = $state("");
+  const wsMatches = $derived.by(() => {
+    const query = wsQuery.trim().toLowerCase();
+    return folderRows.filter(f => workspaceOfFolderKey(f.key) !== null &&
+      (f.label.toLowerCase().includes(query) || f.title.toLowerCase().includes(query)));
+  });
+
+  function focusWorkspaceSearch(input: HTMLInputElement) {
+    if (window.matchMedia("(pointer: fine)").matches) input.focus({ preventScroll: true });
+  }
 
   /** Switch to No Workspace mode: uses an empty per-session scratch folder
    *  under ~/vicuna/scratch/<session-id> so Work engines run without touching
@@ -6799,6 +6809,27 @@
     pendingWorkspace = NO_WORKSPACE_SENTINEL;
     syncScopeToWorkspace(NO_WORKSPACE_SENTINEL);
     persistPrefs();
+  }
+
+  async function selectScopeFolder(path: string) {
+    wsMenuOpen = false;
+    const chat = activeChat;
+    try {
+      workspaceError = await validateWorkspace(path);
+      if (workspaceError) {
+        error = workspaceError;
+        return;
+      }
+      await persistSessionWorkspace(chat, path);
+      if (chat !== activeChat) return;
+      if (chat && composerMode === "work") chat.workspace = path;
+      pendingWorkspace = path;
+      defaultWorkspace = path;
+      syncScopeToWorkspace(path);
+      persistPrefs();
+    } catch (e: any) {
+      error = workspaceError = e?.message ?? String(e);
+    }
   }
 
   /** Workspace pill (composer bar, work contexts): native folder picker on
@@ -9724,13 +9755,39 @@
                 aria-haspopup="menu"
                 aria-expanded={wsMenuOpen}
                 title="Workspace options"
-                onclick={() => (wsMenuOpen = !wsMenuOpen)}
+                onclick={() => { wsQuery = ""; wsMenuOpen = !wsMenuOpen; }}
               >
                 <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
               </button>
               {#if wsMenuOpen}
                 <button class="sched-backdrop" data-testid="workspace-menu-backdrop" aria-label="Close workspace menu" onclick={() => (wsMenuOpen = false)} tabindex="-1"></button>
                 <div class="ws-menu" data-testid="workspace-menu" role="menu" aria-label="Workspace options">
+                  <label class="ws-search">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+                    <input
+                      type="search"
+                      aria-label="Search workspaces"
+                      placeholder="Search workspaces…"
+                      data-testid="workspace-menu-search"
+                      use:focusWorkspaceSearch
+                      bind:value={wsQuery}
+                      onkeydown={(e) => {
+                        if (e.isComposing) return;
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (wsQuery) wsQuery = "";
+                          else {
+                            wsMenuOpen = false;
+                            document.querySelector<HTMLButtonElement>("[data-testid=workspace-menu-btn]")?.focus();
+                          }
+                        } else if (e.key === "Enter" && wsQuery.trim() && wsMatches.length) {
+                          e.preventDefault();
+                          void selectScopeFolder(wsMatches[0].title);
+                        }
+                      }}
+                    />
+                  </label>
                   <button
                     class="ctx-item ws-menu-opt"
                     role="menuitem"
@@ -9757,6 +9814,30 @@
                   <span class="ws-tooltip" id="workspace-menu-none-tip" role="tooltip">
                     Chat without a project folder. Vicuna uses a temporary empty scratch folder if needed.
                   </span>
+                  <div class="ws-folders">
+                    {#each wsMatches as folder (folder.key)}
+                      {@const path = workspaceOfFolderKey(folder.key)}
+                      {#if path}
+                        {@const selected = folder.key === workspaceFilterKey(rawWsPath)}
+                        <button
+                          class="ctx-item ws-menu-opt"
+                          class:sel={selected}
+                          role="menuitemcheckbox"
+                          aria-checked={selected}
+                          title={folder.title}
+                          data-testid="workspace-menu-folder"
+                          onclick={() => void selectScopeFolder(path)}
+                        >
+                          <span>{folder.label} · {folder.count}</span>
+                          {#if selected}
+                            <svg class="ws-menu-check" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3 3 7-7"/></svg>
+                          {/if}
+                        </button>
+                      {/if}
+                    {:else}
+                      {#if wsQuery.trim()}<div class="ws-empty" role="status">No matching workspaces</div>{/if}
+                    {/each}
+                  </div>
                 </div>
               {/if}
             </div>
@@ -10907,6 +10988,19 @@
   .ws-split > .ws-caret { border-radius: 0 16px 16px 0; padding: 7px 8px 7px 6px; border-left: 1px solid var(--border); color: var(--muted); }
   .ws-split > .ws-pill:hover, .ws-split > .ws-caret:hover { background: var(--hover-3); color: var(--text); }
   .ws-menu { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 41; min-width: 185px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 12px 40px rgba(0,0,0,.14); padding: 5px; display: flex; flex-direction: column; text-align: left; }
+  .ws-search { display: flex; align-items: center; gap: 8px; padding: 8px 12px; color: var(--muted); border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+  .ws-search:focus-within { color: var(--accent); }
+  .ws-search input { width: 0; flex: 1; min-width: 0; font: inherit; font-size: 14px; background: transparent; border: 0; outline: none; color: var(--text); }
+  .ws-search input::placeholder { color: var(--muted); }
+  .ws-empty { padding: 10px 14px; color: var(--muted); font-size: 13px; }
+  .ws-folders { max-height: 32vh; width: min(245px, 60vw); overflow-y: auto; scrollbar-width: thin; scrollbar-color: transparent transparent; }
+  .ws-folders:is(:hover, :focus-within) { scrollbar-color: var(--border-2) transparent; }
+  .ws-folders::-webkit-scrollbar { width: 4px; }
+  .ws-folders::-webkit-scrollbar-thumb { border-radius: 4px; background: transparent; }
+  .ws-folders:is(:hover, :focus-within)::-webkit-scrollbar-thumb { background: var(--border-2); }
+  .ws-folders:has(button) { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+  .ws-folders button { width: 100%; }
+  .ws-folders span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .ws-menu-opt { display: flex; align-items: center; gap: 8px; }
   .ws-menu-opt.sel { background: var(--hover-3); }
   .ws-menu-check { margin-left: auto; color: var(--accent); }

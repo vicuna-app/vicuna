@@ -127,6 +127,8 @@ fn prune_turns(turns: &mut HashMap<String, Arc<TurnState>>, keep: usize) {
 
 pub struct TurnState {
     pub stop: AtomicBool,
+    /// Link guidance only. Never used to authorize a backend operation.
+    pub remote_client: AtomicBool,
     /// "Send now": end the current round (not the turn) and run the queued
     /// messages as the next prompt of this same turn. Cleared when the
     /// engine takes the queue (`acp::take_queue`).
@@ -196,6 +198,15 @@ pub fn turn_is_live(state: &WorkAgentState, turn_id: &str) -> bool {
 }
 
 impl TurnState {
+    /// Added only to engine input, including resumed sessions and queue drains.
+    pub(crate) fn client_note(&self) -> &'static str {
+        if self.remote_client.load(Ordering::Relaxed) {
+            "[Vicuna client: remote or headless. For user-facing previews call share_port and verify the returned Tailscale HTTPS URL. Never give localhost or loopback links. If sharing fails, report the error.]"
+        } else {
+            "[Vicuna client: local to the backend. Verified localhost preview links work here. Use share_port for access from another device or when requested.]"
+        }
+    }
+
     pub(crate) fn with_skills(mut self, enabled: crate::skills::EnabledMap) -> Self {
         self.skills_prompt = crate::skills::format_skills_prompt(&enabled);
         *self.skills_enabled.get_mut() = enabled;
@@ -209,6 +220,7 @@ impl TurnState {
     pub fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
+            remote_client: AtomicBool::new(false),
             interrupt: AtomicBool::new(false),
             soft_interrupt: AtomicBool::new(false),
             queue: Mutex::new(Vec::new()),
@@ -496,6 +508,19 @@ mod tests {
 
     fn msg(text: &str) -> ChatMessage {
         serde_json::from_value(serde_json::json!({ "role": "user", "content": text })).unwrap()
+    }
+
+    #[test]
+    fn queued_preview_guidance_tracks_the_client_without_editing_history() {
+        let turn = TurnState::new();
+        let messages = [msg("preview")];
+        let (local, _) = crate::acp::messages_text(&turn, &messages);
+        assert!(local.contains("client: local"));
+        turn.remote_client.store(true, Ordering::Relaxed);
+        let (remote, _) = crate::acp::messages_text(&turn, &messages);
+        assert!(remote.contains("share_port") && remote.contains("Never give localhost"));
+        assert!(remote.ends_with("\n\npreview"));
+        assert_eq!(messages[0].content, "preview");
     }
 
     #[test]

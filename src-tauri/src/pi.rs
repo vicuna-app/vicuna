@@ -631,7 +631,7 @@ pub async fn run_turn_inner(
         .filter(|g| !g.trim().is_empty())
         .map(|g| format!("\n\n[Session goal: {g} — keep working until it is fully achieved.]"))
         .unwrap_or_default();
-    let base_text = format!("{}{}", last_user.content, goal_note);
+    let base_text = format!("{}\n\n{}{}", turn.client_note(), last_user.content, goal_note);
     let fresh_text = format!(
         "{}\n\n---\n{}{}",
         acp::system_prompt(workspace, None, session_id, turn.skills_prompt()).trim(),
@@ -829,7 +829,7 @@ async fn run_process(
                         let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
                         let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
                         emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
-                        let (t, imgs) = acp::messages_text(&drained);
+                        let (t, imgs) = acp::messages_text(turn, &drained);
                         prompt_seq += 1;
                         if let Some(w) = &writer {
                             let _ = w.send(line(&prompt_record(&format!("vicuna-{prompt_seq}"), &t, &imgs)));

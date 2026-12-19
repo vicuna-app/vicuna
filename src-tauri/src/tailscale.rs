@@ -283,6 +283,34 @@ pub fn list_local_shares(proxies: &std::collections::HashMap<u16, u16>) -> Resul
     Ok(resolve_proxies(local_shares(&serve_status(&locate()?)), proxies))
 }
 
+// Automatic cleanup is narrower than an explicit stop. Never remove a
+// direct share, a repointed port, or a host with additional path handlers.
+fn exclusive_proxy_ports(status: &serde_json::Value, proxy: u16) -> Vec<u16> {
+    let Some(web) = status.get("Web").and_then(|v| v.as_object()) else { return vec![] };
+    local_shares(status).into_iter().filter_map(|(https, local)| {
+        let suffix = format!(":{https}");
+        let mut hosts = web.iter().filter(|(host, _)| host.ends_with(&suffix));
+        let handlers = hosts.next()?.1.get("Handlers")?.as_object()?;
+        (local == proxy && hosts.next().is_none() && handlers.len() == 1 && handlers.contains_key("/")).then_some(https)
+    }).collect()
+}
+
+pub(crate) fn retire_proxy(target: u16, proxy: u16) -> Result<bool, String> {
+    let ts = locate()?;
+    let status = serve_status(&ts);
+    if status.is_null() || listening(target) {
+        return Ok(false);
+    }
+    let ports = exclusive_proxy_ports(&status, proxy);
+    if ports.len() != local_shares(&status).iter().filter(|(_, p)| *p == proxy).count() {
+        return Ok(false);
+    }
+    for https in ports {
+        run_ok(&mut tailscale_cmd(&ts, &["serve", &format!("--https={https}"), "off"]))?;
+    }
+    Ok(true)
+}
+
 /// `share_port {action: "stop"}`: turn off every HTTPS share proxying to
 /// localhost:`port`. Refuses the same ports `share_local_port` does, so an
 /// agent can't take down the share Vicuna's own server runs on. Returns the
@@ -301,6 +329,20 @@ pub fn unshare_local_port(port: u16, proxies: &std::collections::HashMap<u16, u1
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cleanup_only_owns_exclusive_preview_routes() {
+        let proxy = json!({"Proxy": "http://127.0.0.1:50200"});
+        let other = json!({"Proxy": "http://127.0.0.1:5197"});
+        let status = json!({"Web": {
+            "deck:5197": {"Handlers": {"/": proxy}},
+            "deck:8443": {"Handlers": {"/": other}},
+            "deck:8444": {"Handlers": {"/": proxy, "/other": other}},
+            "deck:8445": {"Handlers": {"/custom": proxy}}
+        }});
+        assert_eq!(exclusive_proxy_ports(&status, 50200), vec![5197]);
+        assert!(exclusive_proxy_ports(&status, 50201).is_empty());
+    }
 
     #[test]
     fn tailscale_found_on_path_spots_or_host_mount() {
