@@ -170,6 +170,7 @@ async fn forward(mut req: hyper::Request<hyper::body::Incoming>, target: u16) ->
 /// `port_expose` / `share_port share`: refuse forbidden or idle ports, start
 /// the proxy, point tailscale at it. Returns `https://<MagicDNS>:<p>`.
 pub async fn share(port: u16) -> Result<String, String> {
+    let _guard = SHARE_LOCK.lock().await;
     tokio::task::spawn_blocking(move || crate::tailscale::check_shareable(port)).await.map_err(|e| e.to_string())??;
     let (proxy, started) = ensure(port).await?;
     let result = tokio::task::spawn_blocking(move || crate::tailscale::expose_via_proxy(port, proxy)).await.map_err(|e| e.to_string())?;
@@ -178,11 +179,48 @@ pub async fn share(port: u16) -> Result<String, String> {
     if result.is_err() && started {
         stop(port);
     }
+    if started && result.is_ok() {
+        tokio::spawn(watch_listener(port, proxy));
+    }
     result
+}
+
+// Serialize changes to Tailscale with cleanup. Only retire a mapping still
+// owned by this exact proxy. A port number alone never identifies a process.
+static SHARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn watch_listener(target: u16, proxy: u16) {
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if running().get(&proxy) != Some(&target) {
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", target))).await {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => misses += 1,
+            _ => misses = 0,
+        }
+        if misses < 3 {
+            continue;
+        }
+        let _guard = SHARE_LOCK.lock().await;
+        if running().get(&proxy) != Some(&target) {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || crate::tailscale::retire_proxy(target, proxy)).await {
+            Ok(Ok(true)) => {
+                stop(target);
+                return;
+            }
+            _ => misses = 0,
+        }
+    }
 }
 
 /// `share_port stop`: turn off the tailscale entries and the proxy.
 pub async fn unshare(port: u16) -> Result<Vec<u16>, String> {
+    let _guard = SHARE_LOCK.lock().await;
     let proxies = running();
     let r = tokio::task::spawn_blocking(move || crate::tailscale::unshare_local_port(port, &proxies)).await.map_err(|e| e.to_string())?;
     if r.is_ok() {

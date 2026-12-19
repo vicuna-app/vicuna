@@ -7,7 +7,7 @@ import type { McpEnabledMap, McpSelection } from "./mcp";
 
 import type { ChatMsg } from "./ollama";
 import { isTauriRuntime } from "./ollama";
-import { invokeOrBridge, BridgeChannel, bridgeInvoke, bridgeAvailable, isRemoteServer, isServerBacked, useLocalIpc } from "./bridge";
+import { invokeOrBridge, BridgeChannel, bridgeInvoke, bridgeAvailable, backendIsElsewhere, isRemoteServer, isServerBacked, useLocalIpc } from "./bridge";
 import type { Chat } from "./store";
 import type { OpencodeModels, WorkEngineInfo } from "./workGate";
 // pure formatters live in toolFormat.ts (node-testable; the server ports them)
@@ -647,6 +647,7 @@ export async function startWorkAgentTurn(p: WorkTurnParams): Promise<string> {
     freshSession: p.freshSession ?? false,
     workspace: p.workspace,
     messages: p.messages,
+    remoteClient: backendIsElsewhere(),
     sessionId: p.sessionId ?? null,
     lead: p.lead ?? false,
     mcpEnabled: p.mcpEnabled ?? null,
@@ -795,7 +796,7 @@ export async function workTurnLive(turnId: string): Promise<boolean | null> {
 
 /** Queue a steering prompt into a live turn (joins at the next round). */
 export async function queueWorkAgentMsg(turnId: string, id: string, message: ChatMsg, from?: { id: string; title?: string }): Promise<void> {
-  await invokeCmd<void>("work_agent_queue", { turnId, id, message, ...(from ? { from } : {}) });
+  await invokeCmd<void>("work_agent_queue", { turnId, id, message, remoteClient: backendIsElsewhere(), ...(from ? { from } : {}) });
 }
 
 /** Drop a still-queued steering prompt (composer chip removed). */

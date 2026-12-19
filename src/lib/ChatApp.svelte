@@ -6801,6 +6801,27 @@
     persistPrefs();
   }
 
+  async function selectScopeFolder(path: string) {
+    wsMenuOpen = false;
+    const chat = activeChat;
+    try {
+      workspaceError = await validateWorkspace(path);
+      if (workspaceError) {
+        error = workspaceError;
+        return;
+      }
+      await persistSessionWorkspace(chat, path);
+      if (chat !== activeChat) return;
+      if (chat && composerMode === "work") chat.workspace = path;
+      pendingWorkspace = path;
+      defaultWorkspace = path;
+      syncScopeToWorkspace(path);
+      persistPrefs();
+    } catch (e: any) {
+      error = workspaceError = e?.message ?? String(e);
+    }
+  }
+
   /** Workspace pill (composer bar, work contexts): native folder picker on
    *  desktop; inline popup form in plain browsers (no FS access for a
    *  dialog, and no window.prompt — it auto-dismisses headlessly). */
@@ -9757,6 +9778,28 @@
                   <span class="ws-tooltip" id="workspace-menu-none-tip" role="tooltip">
                     Chat without a project folder. Vicuna uses a temporary empty scratch folder if needed.
                   </span>
+                  <div class="ws-folders">
+                    {#each folderRows as folder (folder.key)}
+                      {@const path = workspaceOfFolderKey(folder.key)}
+                      {#if path}
+                        {@const selected = folder.key === workspaceFilterKey(rawWsPath)}
+                        <button
+                          class="ctx-item ws-menu-opt"
+                          class:sel={selected}
+                          role="menuitemcheckbox"
+                          aria-checked={selected}
+                          title={folder.title}
+                          data-testid="workspace-menu-folder"
+                          onclick={() => void selectScopeFolder(path)}
+                        >
+                          <span>{folder.label} · {folder.count}</span>
+                          {#if selected}
+                            <svg class="ws-menu-check" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3 3 7-7"/></svg>
+                          {/if}
+                        </button>
+                      {/if}
+                    {/each}
+                  </div>
                 </div>
               {/if}
             </div>
@@ -10907,6 +10950,10 @@
   .ws-split > .ws-caret { border-radius: 0 16px 16px 0; padding: 7px 8px 7px 6px; border-left: 1px solid var(--border); color: var(--muted); }
   .ws-split > .ws-pill:hover, .ws-split > .ws-caret:hover { background: var(--hover-3); color: var(--text); }
   .ws-menu { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 41; min-width: 185px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 12px 40px rgba(0,0,0,.14); padding: 5px; display: flex; flex-direction: column; text-align: left; }
+  .ws-folders { max-height: 32vh; max-width: min(260px, 60vw); overflow-y: auto; }
+  .ws-folders:has(button) { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+  .ws-folders button { width: 100%; }
+  .ws-folders span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .ws-menu-opt { display: flex; align-items: center; gap: 8px; }
   .ws-menu-opt.sel { background: var(--hover-3); }
   .ws-menu-check { margin-left: auto; color: var(--accent); }

@@ -794,7 +794,7 @@ pub async fn run_turn_inner(
         .filter(|g| !g.trim().is_empty())
         .map(|g| format!("\n\n[Session goal: {g} — keep working until it is fully achieved.]"))
         .unwrap_or_default();
-    let base_text = format!("{}{}", last_user.content, goal_note);
+    let base_text = format!("{}\n\n{}{}", turn.client_note(), last_user.content, goal_note);
     let fresh_text = format!(
         "{}\n\n---\n{}{}",
         acp::system_prompt(workspace, None, session_id, turn.skills_prompt()).trim(),
@@ -985,7 +985,7 @@ async fn run_turns(
                         let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
                         let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
                         emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
-                        let (text, imgs) = acp::messages_text(&drained);
+                        let (text, imgs) = acp::messages_text(turn, &drained);
                         turn_id = None;
                         tools.clear();
                         output_chars = 0;

@@ -1105,7 +1105,7 @@ fn share_port_schema() -> Value {
     json!({
         "name": SHARE_PORT_TOOL,
         "title": "Share a localhost port",
-        "description": "Make a localhost port on this machine (a dev server, preview or app you started) reachable for the user from their own devices: runs `tailscale serve` for it and returns an https://<host>.ts.net:<port> URL that only devices on the user's tailnet can open. The user is often on another device, so localhost/127.0.0.1 links do not work for them: call this and hand out the returned URL (append `path` for a specific page). Something must already be listening on the port. Refuses Vicuna's own server and browser-engine ports. Fails when tailscale is not installed or MagicDNS/HTTPS is off; say so instead of giving a localhost link. Requests reach the port as `localhost`, so dev servers with a Host check (Vite) work unchanged. The share stays until stopped: when the user no longer needs it, call again with `action: \"stop\"` (and `action: \"list\"` shows what is shared).",
+        "description": "Make a localhost port on this machine (a dev server, preview or app you started) reachable for the user from their own devices: runs `tailscale serve` for it and returns an https://<host>.ts.net:<port> URL that only devices on the user's tailnet can open. The user is often on another device, so localhost/127.0.0.1 links do not work for them: call this and hand out the returned URL (append `path` for a specific page). Something must already be listening on the port. Refuses Vicuna's own server and browser-engine ports. Fails when tailscale is not installed or MagicDNS/HTTPS is off; say so instead of giving a localhost link. Requests reach the port as `localhost`, so dev servers with a Host check (Vite) work unchanged. Vicuna cleans up dedicated preview shares after three consecutive refused connections at 30-second intervals. It never kills the server. When the user no longer needs it, call again with `action: \"stop\"` (and `action: \"list\"` shows what is shared).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1148,7 +1148,7 @@ async fn share_port(args: &Value) -> Value {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
             let url = share_url(&base, path);
             text_result(
-                &format!("localhost:{port} is shared on the user's tailnet: {url}\nGive the user this URL (not the localhost one). When they no longer need it, stop it with share_port action \"stop\"."),
+                &format!("localhost:{port} is shared on the user's tailnet: {url}\nVerify this URL serves the preview and give it to the user instead of localhost. The server must outlive the turn. A dead listener triggers automatic share cleanup. When they no longer need it, stop it with share_port action \"stop\"."),
                 false,
             )
         }

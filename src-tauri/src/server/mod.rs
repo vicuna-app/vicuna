@@ -382,6 +382,7 @@ async fn dispatch(
             let turn_id = turns::launch(
                 st,
                 turns::LaunchParams {
+                    remote_client: args.get("remoteClient").and_then(|v| v.as_bool()).unwrap_or(true),
                     uuid,
                     engine,
                     model,
@@ -532,6 +533,11 @@ async fn dispatch(
             // `from`: the sending session ({id, title}) when a window queues
             // on another session's behalf; absent for the user's own prompts
             let from = args.get("from").filter(|v| v.is_object()).cloned();
+            if from.is_none() {
+                if let Some(remote) = args.get("remoteClient").and_then(|v| v.as_bool()) {
+                    turn.remote_client.store(remote, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             turns::queue_into(&st, &tid, &turn, s("id")?, message, from)?;
             Ok(serde_json::Value::Null)
         }

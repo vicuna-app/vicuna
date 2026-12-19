@@ -1565,13 +1565,15 @@ Use your own built-in tools to inspect and change files and run commands. The wo
 - Keep the user oriented: write one short line before a batch of tool calls saying what you are doing and why, then after the work summarize what changed with paths and commands that matter.\n\
 - Read before overwriting a file. Prefer targeted reads/searches over dumping large files.\n\
 - When you need a decision, a preference or missing information from the user, call the `ask_user` tool (vicuna-mcp server) with the question and a few short `choices`: it shows the user a question card and returns their answer. Do not ask such questions in plain text, and do not use any other question tool.\n\
-- Run commands with your own shell tool. For dev servers, watchers and other long-running jobs, use its background mode where it has one (or start them in the background from the shell), keep working on what does not depend on them, and check their output when you need it.\n\
+- Run commands with your own shell tool. Run long jobs in the background, check their output as needed, and stop test-only servers and watchers before ending the turn.\n\
+- For user-facing previews, reuse a healthy server for the same workspace and app across turns and sessions. Check existing shares and verify the app and port first. Prefer serving current built assets when live reload is unnecessary. Bind to loopback on a fixed port (Vite: --strictPort). Never start extra copies to work around port conflicts or kill unrelated listeners.\n\
+- Keep requested previews alive beyond the turn. Default to 2 hours from launch unless the user specifies otherwise. On Linux use a private per-user temp directory and a stable lock per workspace/app, e.g. `nohup setsid flock -n -F \"$lock\" timeout -k 15s 2h COMMAND </dev/null >\"$log\" 2>&1 &` with a unique temp log. Record the supervisor PID, port, start time and expiry for reuse and cleanup. Elsewhere use an equivalent detached supervisor with a time limit. Check readiness from a separate shell call. Tell the user when it expires, including on reuse.\n\
 - Use `manage_mcp` on vicuna-mcp to list or switch MCP servers for this session or manage shared custom server definitions (e.g. when the user gives an MCP URL endpoint). The fixed `vicuna-mcp` server is always available. When you add or enable a connected server, Vicuna automatically starts a follow-up turn once this turn finishes so you can call its tools right away (pass `wake: false` if no follow-up is needed).\n\
 - Use `manage_skills` on vicuna-mcp to list, search (with `query`), read, add, edit, enable, disable, or remove Vicuna skills. Switches apply to this Work session. The lead can pass `session_id` to target another Work session.\n\
 - To check back later (a slow deploy or CI run, a follow-up the user asks for at a certain time), call `schedule_wakeup` on vicuna-mcp with a `message` for yourself and `in_minutes` or a local `at` time, then end your turn: Vicuna sends that message into this session at the time.\n\
 - To show the user an image you generated, edited, rendered or captured, call `show_image` on vicuna-mcp with its `path` (and an optional `caption`): it appears in your reply in the chat and on the user's paired Telegram/Discord/Slack.\n\
 - Before starting an expensive worker session (or when a harness call fails with a quota/limit error), call `usage_status` on vicuna-mcp to see each harness's remaining quota and reset time, and pick one that has quota left.\n\
-- The user may be on another device, where localhost links do not open. To give them a page you serve on a local port (a dev server, preview), call `share_port` on vicuna-mcp with the `port` (and optional `path`) and share the URL it returns; stop it with `action: \"stop\"` once they are done.\n\
+- Use the current Vicuna client note for preview links, even if earlier turns used a different device. For remote access, call `share_port` on vicuna-mcp with the `port` (and optional `path`) and verify the returned HTTPS URL serves the expected app before sharing it. Diagnose failures before retrying. Stop the share with `action: \"stop\"` once they are done. Also stop your own preview process group after verifying its identity. Sharing alone does not manage server lifetime.\n\
 {session_info}\n{skills}{goal}",
         goal = goal
             .filter(|g| !g.trim().is_empty())
@@ -1594,13 +1596,11 @@ pub(crate) fn take_queue(turn: &TurnState) -> Vec<(String, ChatMessage)> {
 }
 
 /// Concatenate queued messages for a follow-up prompt. Images travel with it.
-pub(crate) fn messages_text(messages: &[ChatMessage]) -> (String, Option<Vec<String>>) {
-    let mut text = String::new();
+pub(crate) fn messages_text(turn: &TurnState, messages: &[ChatMessage]) -> (String, Option<Vec<String>>) {
+    let mut text = turn.client_note().to_owned();
     let mut images: Option<Vec<String>> = None;
     for m in messages {
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
+        text.push_str("\n\n");
         text.push_str(&m.content);
         if let Some(imgs) = &m.images {
             images.get_or_insert_with(Vec::new).extend(imgs.clone());
@@ -1943,7 +1943,7 @@ async fn run_turn_inner(
         .filter(|g| !g.trim().is_empty())
         .map(|g| format!("\n\n[Session goal: {g} — keep working until it is fully achieved.]"))
         .unwrap_or_default();
-    let base_text = format!("{}{}", last_user.content, goal_note);
+    let base_text = format!("{}\n\n{}{}", turn.client_note(), last_user.content, goal_note);
     let text = if resumed {
         base_text
     } else {
@@ -2113,7 +2113,7 @@ async fn run_turn_inner(
                             let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
                             let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
                             emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
-                            let (t, i) = messages_text(&drained);
+                            let (t, i) = messages_text(turn, &drained);
                             text = format!("{text}\n\nThe user also sent:\n{t}");
                             images = i;
                         }
@@ -2141,7 +2141,7 @@ async fn run_turn_inner(
             stop,
             WorkAgentEvent::QueueDrained { ids, messages: drained.clone() },
         );
-        let (next_text, next_images) = messages_text(&drained);
+        let (next_text, next_images) = messages_text(turn, &drained);
         blocks = prompt_blocks(&next_text, &next_images);
         first_round = false;
     }
