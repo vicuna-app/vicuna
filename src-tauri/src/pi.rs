@@ -141,7 +141,7 @@ pub fn parse_models_output(out: &str) -> Vec<OpencodeModel> {
         if models.iter().any(|m| m.id == id) {
             continue;
         }
-        models.push(OpencodeModel { id, provider: provider.to_string(), name: None });
+        models.push(OpencodeModel { efforts: vec![], id, provider: provider.to_string(), name: None });
     }
     models
 }

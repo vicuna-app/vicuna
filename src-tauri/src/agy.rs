@@ -238,6 +238,7 @@ pub fn parse_models_output(out: &str) -> Vec<OpencodeModel> {
         }
         let name = name.trim();
         models.push(OpencodeModel {
+            efforts: vec![],
             id: id.to_string(),
             provider: provider_of(id).to_string(),
             name: (!name.is_empty()).then(|| name.to_string()),

@@ -611,6 +611,7 @@ export async function selectWorkEngine(engine: string): Promise<WorkEngineInfo> 
 }
 
 export interface WorkTurnParams extends McpSelection {
+  effort?: string;
   skillsEnabled?: SkillsEnabledMap;
   /** "opencode" | "claude" | "codex" | "fx" | "agy" | "pi" (absent = the backend's saved choice) */
   engine?: string;
@@ -644,6 +645,7 @@ export async function startWorkAgentTurn(p: WorkTurnParams): Promise<string> {
   const args = {
     engine: p.engine ?? null,
     model: p.model,
+    ...(p.effort ? { effort: p.effort } : {}),
     freshSession: p.freshSession ?? false,
     workspace: p.workspace,
     messages: p.messages,

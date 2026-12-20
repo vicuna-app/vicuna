@@ -629,7 +629,7 @@ async fn fx_list_models(client: &AcpClient, cwd: &str) -> Result<Vec<crate::open
             let Some(m) = o.get("value").and_then(|v| v.as_str()) else { continue };
             let id = format!("{provider}/{m}");
             if !out.iter().any(|x: &crate::opencode::OpencodeModel| x.id == id) {
-                out.push(crate::opencode::OpencodeModel { id, provider: provider.to_string(), name: None });
+                out.push(crate::opencode::OpencodeModel { efforts: vec![], id, provider: provider.to_string(), name: None });
             }
         }
     };

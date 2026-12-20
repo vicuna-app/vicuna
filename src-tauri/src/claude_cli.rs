@@ -159,7 +159,18 @@ pub fn parse_models(init_response: &Value) -> Vec<OpencodeModel> {
         if out.iter().any(|x| x.id == id) {
             continue;
         }
+        let efforts = if m["supportsEffort"].as_bool() == Some(false) {
+            vec![]
+        } else if let Some(levels) = m["supportedEffortLevels"].as_array() {
+            levels.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+        } else if m["supportsEffort"].as_bool() == Some(true) || id.starts_with("opus") || id.starts_with("sonnet") {
+            // Older initialize responses provide aliases without capability metadata.
+            vec!["low".into(), "medium".into(), "high".into()]
+        } else {
+            vec![]
+        };
         out.push(OpencodeModel {
+            efforts,
             id: id.to_string(),
             provider: "claude".to_string(),
             name: m.get("displayName").and_then(|v| v.as_str()).map(str::to_string),
@@ -560,6 +571,9 @@ async fn run_process(
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
+    if let Some(level) = turn.effort.as_deref() {
+        cmd.args(["--effort", level]);
+    }
     if let Some(r) = resume {
         cmd.args(["--resume", r]);
     }
@@ -788,6 +802,18 @@ mod tests {
         // its own result then ends the turn
         assert!(may_close_stdin(0, owed - 1));
         assert_eq!(self_started_rounds(&json!({"type":"system","subtype":"init"})), 0);
+    }
+
+    #[test]
+    fn effort_respects_advertised_levels_and_opt_out() {
+        let models = parse_models(&json!({"models": [
+            {"value":"opus", "supportedEffortLevels":["low", "max"]},
+            {"value":"sonnet", "supportsEffort":false},
+            {"value":"haiku"}
+        ]}));
+        assert_eq!(models[0].efforts, vec!["low", "max"]);
+        assert!(models[1].efforts.is_empty());
+        assert!(models[2].efforts.is_empty());
     }
 
     #[test]

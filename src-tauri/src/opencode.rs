@@ -408,6 +408,8 @@ pub(crate) async fn run_capture(bin: &Path, args: &[&str], timeout: Duration) ->
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct OpencodeModel {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
     /// `provider/model` exactly as opencode accepts it (Claude: the `--model`
     /// value the CLI lists in its initialize response, e.g. "haiku").
     pub id: String,
@@ -452,6 +454,7 @@ pub fn parse_models_output(stdout: &str) -> Vec<OpencodeModel> {
         }
         if seen.insert(line.to_string()) {
             out.push(OpencodeModel {
+                efforts: vec![],
                 id: line.to_string(),
                 provider: provider.to_string(),
                 name: None,

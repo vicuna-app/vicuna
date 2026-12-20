@@ -126,6 +126,7 @@ fn prune_turns(turns: &mut HashMap<String, Arc<TurnState>>, keep: usize) {
 }
 
 pub struct TurnState {
+    pub effort: Option<String>,
     pub stop: AtomicBool,
     /// Link guidance only. Never used to authorize a backend operation.
     pub remote_client: AtomicBool,
@@ -198,6 +199,11 @@ pub fn turn_is_live(state: &WorkAgentState, turn_id: &str) -> bool {
 }
 
 impl TurnState {
+    pub(crate) fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort.filter(|e| !e.is_empty() && e.len() <= 32 && e.bytes().all(|b| b.is_ascii_lowercase()));
+        self
+    }
+
     /// Added only to engine input, including resumed sessions and queue drains.
     pub(crate) fn client_note(&self) -> &'static str {
         if self.remote_client.load(Ordering::Relaxed) {
@@ -219,6 +225,7 @@ impl TurnState {
 
     pub fn new() -> Self {
         Self {
+            effort: None,
             stop: AtomicBool::new(false),
             remote_client: AtomicBool::new(false),
             interrupt: AtomicBool::new(false),
@@ -379,6 +386,7 @@ pub async fn work_agent_start(
     session_id: Option<String>,
     goal_text: Option<String>,
     fresh_session: Option<bool>,
+    effort: Option<String>,
     engine: Option<String>,
     lead: Option<bool>,
     mcp_enabled: Option<crate::mcp::EnabledMap>,
@@ -392,7 +400,7 @@ pub async fn work_agent_start(
         return Err(engine.missing_message());
     }
     crate::vicuna_mcp::set_app_handle(app.clone());
-    let turn = Arc::new(TurnState::new().with_skills(skills_enabled.unwrap_or_else(crate::skills::defaults)));
+    let turn = Arc::new(TurnState::new().with_effort(effort).with_skills(skills_enabled.unwrap_or_else(crate::skills::defaults)));
     turn.lead.store(lead.unwrap_or(false), Ordering::Relaxed);
     let turn_id = agent_state.next_turn(turn.clone());
     let mgr = app.state::<crate::mcp::McpManager>().inner().clone();

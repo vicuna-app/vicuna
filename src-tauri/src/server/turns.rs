@@ -100,6 +100,7 @@ pub struct LaunchParams {
     pub messages: Vec<ChatMessage>,
     pub session_id: Option<String>,
     pub fresh_session: bool,
+    pub effort: Option<String>,
     pub lead: bool,
     pub rec: Option<Recorder>,
     pub report_to: Option<String>,
@@ -274,7 +275,7 @@ pub async fn launch(st: &Arc<BridgeState>, p: LaunchParams) -> Result<String, St
         (Some(db), Some(id)) => crate::server_store::session_skills(db, id).await?,
         _ => None,
     }.or(p.skills_enabled).unwrap_or_else(|| crate::workspace_defaults::skill_defaults(Some(&p.workspace)));
-    let turn = Arc::new(TurnState::new().with_skills(skills_enabled));
+    let turn = Arc::new(TurnState::new().with_effort(p.effort).with_skills(skills_enabled));
     turn.remote_client.store(p.remote_client, Ordering::Relaxed);
     turn.lead.store(p.lead, Ordering::Relaxed);
     let turn_id = st.agent.next_turn(turn.clone());
@@ -735,6 +736,7 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
     let previous_model = reply_at.and_then(|i| messages[i]["model"].as_str());
     let clear_at = messages.iter().rposition(|m| m["contextCleared"] == true);
     let fresh_session = clear_at.is_some_and(|i| reply_at.is_none_or(|r| i > r))
+            effort: None,
         || engine.changes_cli_account(previous_model);
     let created = now_ms();
     for mut msg in user_msgs {

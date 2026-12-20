@@ -389,6 +389,7 @@ async fn dispatch(
                     workspace: s("workspace")?,
                     messages,
                     session_id,
+                    effort: args.get("effort").and_then(|v| v.as_str()).map(str::to_owned),
                     fresh_session: args.get("freshSession").and_then(|v| v.as_bool()).unwrap_or(false),
                     lead: args.get("lead").and_then(|v| v.as_bool()).unwrap_or(false),
                     report_to: rec.as_ref().and(arg_opt_str(args, "reportTo")),

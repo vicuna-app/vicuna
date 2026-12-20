@@ -952,6 +952,7 @@ pub fn manifest_models(key: &str) -> Vec<crate::opencode::OpencodeModel> {
 
 pub fn model_entry(id: &str, label: Option<&str>) -> crate::opencode::OpencodeModel {
     crate::opencode::OpencodeModel {
+        efforts: vec![],
         id: id.to_string(),
         provider: id.split_once('/').map(|(p, _)| p.to_string()).unwrap_or_default(),
         name: label.map(str::to_string),

@@ -87,6 +87,7 @@ export function workEngineMenuItems(info: WorkEngineInfo | null): EngineSummary[
 }
 
 export interface OpencodeModel {
+  efforts?: string[];
   /** the engine's model id: opencode `provider/model`, Claude e.g. "haiku", Codex e.g. "gpt-6-luna" */
   id: string;
   provider: string;

@@ -245,6 +245,8 @@ async fn read_loop(
 // Fetched fresh on every call (the picker re-asks on every open): a
 // process-lifetime cache hid newly released OpenAI models (e.g.
 // gpt-6.3-astra) until a Vicuna restart, so there is deliberately
+            efforts: m["supportedReasoningEfforts"].as_array().into_iter().flatten()
+                .filter_map(|e| e["reasoningEffort"].as_str()).map(str::to_owned).collect(),
 // no cache here — `codex app-server`'s list is the live source.
 
 /// `model/list` pages -> picker rows (hidden models left out).
@@ -860,12 +862,14 @@ pub async fn run_turn_inner(
     Ok(())
 }
 
-fn turn_start_params(thread: &str, model: Option<&str>, input: Vec<Value>) -> Value {
+fn turn_start_params(thread: &str, model: Option<&str>, effort: Option<&str>, input: Vec<Value>) -> Value {
     let mut p = json!({ "threadId": thread, "input": input });
     if let Some(m) = model {
         p["model"] = json!(m);
     }
-    if let Some(e) = std::env::var(EFFORT_ENV).ok().filter(|e| !e.trim().is_empty()) {
+    if let Some(level) = effort {
+        p["effort"] = json!(level);
+    } else if let Some(e) = std::env::var(EFFORT_ENV).ok().filter(|e| !e.trim().is_empty()) {
         p["effort"] = json!(e.trim());
     }
     p
@@ -884,7 +888,7 @@ async fn run_turns(
     on_event: &Channel<WorkAgentEvent>,
 ) -> Result<(), String> {
     let stop = &turn.stop;
-    let mut start_rx = Some(server.send_request("turn/start", turn_start_params(thread, model, user_input(first_text, &last_user.images))));
+    let mut start_rx = Some(server.send_request("turn/start", turn_start_params(thread, model, turn.effort.as_deref(), user_input(first_text, &last_user.images))));
     emit_ev(on_event, stop, WorkAgentEvent::RoundStart { mode: "fresh".into() });
     let mut turn_id: Option<String> = None;
     let mut tools: HashMap<String, String> = HashMap::new();
@@ -991,7 +995,7 @@ async fn run_turns(
                         output_chars = 0;
                         out_tokens = None;
                         started = Instant::now();
-                        start_rx = Some(server.send_request("turn/start", turn_start_params(thread, model, user_input(&text, &imgs))));
+                        start_rx = Some(server.send_request("turn/start", turn_start_params(thread, model, turn.effort.as_deref(), user_input(&text, &imgs))));
                         emit_ev(on_event, stop, WorkAgentEvent::RoundStart { mode: "continue".into() });
                     }
                     _ => {
@@ -1003,6 +1007,19 @@ async fn run_turns(
             }
             _ = stop_tick.tick() => {
                 if !stop.load(Ordering::Relaxed) && turn.interrupt.load(Ordering::Relaxed) && interrupted_at.is_none() {
+    #[test]
+    fn effort_from_model_list_reaches_turn_start() {
+        let models = parse_models(&[json!({"data": [
+            {"model":"a", "supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+            {"model":"b"}
+        ]})]);
+        assert_eq!(models[0].efforts, vec!["high"]);
+        assert!(models[1].efforts.is_empty());
+        let params = turn_start_params("thread", Some("a"), Some("high"), vec![]);
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["model"], "a");
+    }
+
                     if let Some(t) = &turn_id {
                         interrupted_at = Some(Instant::now());
                         soft = true;
