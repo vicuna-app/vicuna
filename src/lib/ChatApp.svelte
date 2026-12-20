@@ -2340,6 +2340,10 @@
   let ocModels = $state<OpencodeModels | null>(null);
   let modelsLoadingFor = $state<string | null>(null);
   const ocModelsLoading = $derived(modelsLoadingFor === engineId(workEngineInfo));
+  let modelFetchSeq = 0;
+  let ocModelsError = $state<string | null>(null);
+  /** Work model pick, persisted backend-side (null = opencode's default). */
+  let workModel = $state<string | null>(null);
   // Scoped to the exact harness account and model, including across reloads.
   const effortOverrides = $state<Record<string, string>>({});
   function effortKey(engine: string, model: string) {
@@ -2362,16 +2366,16 @@
     } catch { /* in-memory choice still applies */ }
     if (workModel !== model) void pickWorkModel(model);
   }
-  let modelFetchSeq = 0;
-  let ocModelsError = $state<string | null>(null);
-  /** Work model pick, persisted backend-side (null = opencode's default). */
-  let workModel = $state<string | null>(null);
   async function refreshOpencodeModels() {
     if (!workEngineInfo?.installed || ocModelsLoading) return;
     const eng = engineId(workEngineInfo);
     const seq = ++modelFetchSeq;
     modelsLoadingFor = eng;
     ocModelsError = null;
+    try {
+      const list = await listWorkModels(eng);
+      if (seq !== modelFetchSeq || engineId(workEngineInfo) !== eng) return;
+      ocModels = list;
       for (const row of list.models) {
         const saved = workEffort(eng, row.id);
         if (saved && row.efforts && !row.efforts.includes(saved)) {
@@ -2380,10 +2384,6 @@
           try { localStorage.removeItem(key); } catch { /* storage unavailable */ }
         }
       }
-    try {
-      const list = await listWorkModels(eng);
-      if (seq !== modelFetchSeq || engineId(workEngineInfo) !== eng) return;
-      ocModels = list;
       // a session with its own pick keeps it; the list's current is the global one
       const own = activeChat?.engine ? activeChat : null;
       workModel = own ? (own.workModel ?? null) : list.current;
@@ -8053,7 +8053,6 @@
       await serverSavesIdle();
       const row = serverSaveRow(live() ?? chat);
       if (row) persist = { chat: row, index: curIndex };
-        effort: workEffort(turnEngine, turnPick),
       const lead = live()?.leadId;
       if (reportIds.has(chat.id) && lead) {
         reportIds.delete(chat.id);
@@ -8066,6 +8065,7 @@
         reportTo,
         engine: turnEngine,
         model: turnPick ?? "",
+        effort: workEffort(turnEngine, turnPick),
         lead: own.role === "lead",
         mcpEnabled: (live() ?? chat).mcpEnabled,
         skillsEnabled: (live() ?? chat).skillsEnabled,
@@ -10052,19 +10052,6 @@
                     <div class="no-match" data-testid="opencode-models-loading">Loading models from {workEngineLabel}…</div>
                   {:else if ocModelsError}
                     <div class="no-match" data-testid="opencode-models-error">{ocModelsError}</div>
-                      {#if (workEngineBase === "codex" || workEngineBase === "claude") && choice.efforts?.length}
-                        <label class="work-effort">
-                          Effort
-                          <select aria-label={`Effort for ${choice.name ?? choice.id}`} data-testid="work-effort"
-                            value={workEffort(engineId(workEngineInfo), choice.id) ?? ""}
-                            onchange={(e) => pickEffort(choice.id, e.currentTarget.value)}>
-                            <option value="">Default</option>
-                            {#each choice.efforts as level}
-                              <option value={level}>{level.charAt(0).toUpperCase() + level.slice(1)}</option>
-                            {/each}
-                          </select>
-                        </label>
-                      {/if}
                   {/if}
                   <div class="model-opt-row {workModel === null ? 'sel' : ''}">
                     <button class="model-opt" data-testid="model-opt" data-model="" onclick={() => void pickWorkModel(null)}>
@@ -10078,6 +10065,19 @@
                         <span class="model-opt-top"><span class="model-opt-name">{choice.name ?? choice.id}</span></span>
                         {#if choice.name && choice.name !== choice.id}<span class="model-opt-id">{choice.id}</span>{/if}
                       </button>
+                      {#if (workEngineBase === "codex" || workEngineBase === "claude") && choice.efforts?.length}
+                        <label class="work-effort">
+                          Effort
+                          <select aria-label={`Effort for ${choice.name ?? choice.id}`} data-testid="work-effort"
+                            value={workEffort(engineId(workEngineInfo), choice.id) ?? ""}
+                            onchange={(e) => pickEffort(choice.id, e.currentTarget.value)}>
+                            <option value="">Default</option>
+                            {#each choice.efforts as level}
+                              <option value={level}>{level.charAt(0).toUpperCase() + level.slice(1)}</option>
+                            {/each}
+                          </select>
+                        </label>
+                      {/if}
                     </div>
                   {:else}
                     {#if ocModels}<div class="no-match">No matches</div>{/if}
@@ -11150,8 +11150,6 @@
     .ws-tooltip { transition: none; }
   }
   .prov-ico { display: inline-flex; flex: none; align-items: center; justify-content: center; color: var(--muted-2); }
-  .work-effort { display: grid; gap: 2px; margin-right: 12px; font-size: 11px; color: var(--muted); }
-  .work-effort select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 3px 5px; cursor: pointer; }
   .model-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: inherit; }
   .model-pill-wrap { position: relative; }
   .model-backdrop { position: fixed; inset: 0; background: transparent; border: none; cursor: default; z-index: 9; }
@@ -11165,6 +11163,8 @@
   .model-opt-id { font-size: 11.5px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 21px; }
   .model-opt:hover { background: var(--hover-3); }
   .model-opt.sel { background: var(--hover-3); }
+  .work-effort { display: grid; gap: 2px; margin-right: 12px; font-size: 11px; color: var(--muted); }
+  .work-effort select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 3px 5px; cursor: pointer; }
   .model-opt-row { display: flex; align-items: center; }
   .model-opt-row:hover { background: var(--hover-3); }
   .model-opt-row.sel { background: var(--hover-3); }

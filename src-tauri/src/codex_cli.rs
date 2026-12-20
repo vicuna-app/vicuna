@@ -245,8 +245,6 @@ async fn read_loop(
 // Fetched fresh on every call (the picker re-asks on every open): a
 // process-lifetime cache hid newly released OpenAI models (e.g.
 // gpt-6.3-astra) until a Vicuna restart, so there is deliberately
-            efforts: m["supportedReasoningEfforts"].as_array().into_iter().flatten()
-                .filter_map(|e| e["reasoningEffort"].as_str()).map(str::to_owned).collect(),
 // no cache here — `codex app-server`'s list is the live source.
 
 /// `model/list` pages -> picker rows (hidden models left out).
@@ -263,6 +261,8 @@ pub fn parse_models(pages: &[Value]) -> Vec<OpencodeModel> {
             continue;
         }
         out.push(OpencodeModel {
+            efforts: m["supportedReasoningEfforts"].as_array().into_iter().flatten()
+                .filter_map(|e| e["reasoningEffort"].as_str()).map(str::to_owned).collect(),
             id: id.to_string(),
             provider: "codex".to_string(),
             name: m.get("displayName").and_then(Value::as_str).map(str::to_string),
@@ -1007,19 +1007,6 @@ async fn run_turns(
             }
             _ = stop_tick.tick() => {
                 if !stop.load(Ordering::Relaxed) && turn.interrupt.load(Ordering::Relaxed) && interrupted_at.is_none() {
-    #[test]
-    fn effort_from_model_list_reaches_turn_start() {
-        let models = parse_models(&[json!({"data": [
-            {"model":"a", "supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
-            {"model":"b"}
-        ]})]);
-        assert_eq!(models[0].efforts, vec!["high"]);
-        assert!(models[1].efforts.is_empty());
-        let params = turn_start_params("thread", Some("a"), Some("high"), vec![]);
-        assert_eq!(params["effort"], "high");
-        assert_eq!(params["model"], "a");
-    }
-
                     if let Some(t) = &turn_id {
                         interrupted_at = Some(Instant::now());
                         soft = true;
@@ -1050,6 +1037,19 @@ async fn run_turns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_from_model_list_reaches_turn_start() {
+        let models = parse_models(&[json!({"data": [
+            {"model":"a", "supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+            {"model":"b"}
+        ]})]);
+        assert_eq!(models[0].efforts, vec!["high"]);
+        assert!(models[1].efforts.is_empty());
+        let params = turn_start_params("thread", Some("a"), Some("high"), vec![]);
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["model"], "a");
+    }
 
     #[test]
     fn models_come_from_model_list() {

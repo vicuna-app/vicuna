@@ -736,7 +736,6 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
     let previous_model = reply_at.and_then(|i| messages[i]["model"].as_str());
     let clear_at = messages.iter().rposition(|m| m["contextCleared"] == true);
     let fresh_session = clear_at.is_some_and(|i| reply_at.is_none_or(|r| i > r))
-            effort: None,
         || engine.changes_cli_account(previous_model);
     let created = now_ms();
     for mut msg in user_msgs {
@@ -758,6 +757,7 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
         st,
         LaunchParams {
             uuid: uuid(),
+            effort: None,
             remote_client: true, // messaging bridges and other headless deliveries
             engine,
             model: Some(pick.unwrap_or_default()),
