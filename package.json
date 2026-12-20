@@ -1,6 +1,6 @@
 {
   "name": "vicuna",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "Vicuna — minimal desktop app for coding agents (Work) and Ollama chat",
   "type": "module",
   "scripts": {
