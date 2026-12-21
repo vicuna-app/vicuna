@@ -30,7 +30,7 @@ export interface CatalogEntry {
   variants: CatalogVariant[];
 }
 
-export const CATALOG_UPDATED = "2026-10-30";
+export const CATALOG_UPDATED = "2026-12-21";
 
 export const MODEL_CATALOG: CatalogEntry[] = [
   {
@@ -1681,15 +1681,6 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     ]
   },
   {
-    name: "minimax-m2.7",
-    blurb: "MiniMax's M2-series model for coding, agentic workflows, and professional productivity.",
-    params: "",
-    cats: ["chat", "reasoning"],
-    variants: [
-      { tag: "cloud", size: "cloud", sizeMB: 0 },
-    ]
-  },
-  {
     name: "minimax-m3",
     blurb: "MiniMax M3: Coding & Agentic Frontier. 1M context window. Native Multimodality.",
     params: "",
@@ -1727,15 +1718,6 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     variants: [
       { tag: "latest", size: "~73 GB", sizeMB: 73220 },
       { tag: "123b", size: "~73 GB", sizeMB: 73220 },
-    ]
-  },
-  {
-    name: "mistral-large-3",
-    blurb: "A general-purpose multimodal mixture-of-experts model for production-grade tasks and enterprise workloads.",
-    params: "",
-    cats: ["chat", "vision"],
-    variants: [
-      { tag: "675b-cloud", size: "cloud", sizeMB: 0 },
     ]
   },
   {
@@ -1857,7 +1839,6 @@ export const MODEL_CATALOG: CatalogEntry[] = [
       { tag: "latest", size: "~24 GB", sizeMB: 24272 },
       { tag: "4b", size: "~2.8 GB", sizeMB: 2838 },
       { tag: "30b", size: "~24 GB", sizeMB: 24272 },
-      { tag: "30b-cloud", size: "cloud", sizeMB: 0 },
       { tag: "4b-mlx", size: "~2.9 GB", sizeMB: 2949 },
       { tag: "30b-a3b", size: "~24 GB", sizeMB: 24272 },
       { tag: "30b-a3b-mlx", size: "~18.3 GB", sizeMB: 18310 },
@@ -1894,6 +1875,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
       { tag: "latest", size: "~25 GB", sizeMB: 24750 },
       { tag: "e4b", size: "~7.9 GB", sizeMB: 7909 },
       { tag: "74b-a9b", size: "~25 GB", sizeMB: 24750 },
+      { tag: "e2b", size: "~4.1 GB", sizeMB: 4094 },
     ]
   },
   {
@@ -2451,7 +2433,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     variants: [
       { tag: "latest", size: "~17.7 GB", sizeMB: 17742 },
       { tag: "27b", size: "~17.7 GB", sizeMB: 17742 },
-      { tag: "27b-mlx", size: "~18.2 GB", sizeMB: 18175 },
+      { tag: "27b-mlx", size: "~19.4 GB", sizeMB: 19442 },
     ]
   },
   {
@@ -2460,10 +2442,10 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     params: "",
     cats: ["chat", "reasoning", "vision"],
     variants: [
-      { tag: "125b-a6b-nvfp4", size: "~105 GB", sizeMB: 104852 },
+      { tag: "125b-a6b-nvfp4", size: "~105 GB", sizeMB: 104853 },
       { tag: "125b-a6b-q4_K_M", size: "~120 GB", sizeMB: 120058 },
       { tag: "125b-a6b-q8_0", size: "~189 GB", sizeMB: 189132 },
-      { tag: "125b-mlx", size: "~105 GB", sizeMB: 104852 },
+      { tag: "125b-mlx", size: "~105 GB", sizeMB: 104853 },
     ]
   },
   {
@@ -2889,6 +2871,250 @@ export const MODEL_CATALOG: CatalogEntry[] = [
       { tag: "latest", size: "~5.0 GB", sizeMB: 5037 },
       { tag: "1.5b", size: "~866 MB", sizeMB: 866 },
       { tag: "9b", size: "~5.0 GB", sizeMB: 5037 },
+    ]
+  },
+  {
+    name: "autotrust-jev",
+    blurb: "AutoTrust’s decision models return choices, yes/no probabilities, and ratings for the questions you supply",
+    params: "9B–35B",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~11.2 GB", sizeMB: 11231 },
+      { tag: "9b", size: "~11.2 GB", sizeMB: 11231 },
+      { tag: "35b", size: "~26 GB", sizeMB: 25619 },
+    ]
+  },
+  {
+    name: "clef-2",
+    blurb: "Cloudflare's multimodal decision model that turns text, JSON and images into choices, yes/no probabilities and scores.",
+    params: "",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~34 GB", sizeMB: 33917 },
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+      { tag: "35b-a3b", size: "~34 GB", sizeMB: 33917 },
+      { tag: "35b-a3b-cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "d3.1-nano",
+    blurb: "A 2.2B decision model from Semantic Router Labs that answers multiple-choice, yes-or-no and rating questions about text and images.",
+    params: "2B",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~2.6 GB", sizeMB: 2624 },
+      { tag: "2b", size: "~2.6 GB", sizeMB: 2624 },
+    ]
+  },
+  {
+    name: "embeddinggemma-biomed",
+    blurb: "Google DeepMind’s open embedding model for medical text and images, built on EmbeddingGemma 2 and designed to run on hardware you control.",
+    params: "740M",
+    cats: ["chat", "vision", "embedding"],
+    variants: [
+      { tag: "latest", size: "~1.3 GB", sizeMB: 1292 },
+      { tag: "740m", size: "~1.3 GB", sizeMB: 1292 },
+    ]
+  },
+  {
+    name: "ergo",
+    blurb: "Amazon's frontier open-weights model for software engineering and agentic workflows.",
+    params: "",
+    cats: ["chat", "reasoning"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "flint-1.1",
+    blurb: "Recursive's mixture-of-experts model for coding agents, with 39.8B total parameters, about 2.5B active per token, and a 256K context window.",
+    params: "",
+    cats: ["chat", "reasoning"],
+    variants: [
+      { tag: "latest", size: "~24 GB", sizeMB: 24167 },
+      { tag: "40b-a2b", size: "~24 GB", sizeMB: 24167 },
+    ]
+  },
+  {
+    name: "glm-5.4",
+    blurb: "GLM-5.4 is Z.ai’s new flagship model built on a Loop Transformer architecture.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "hy4",
+    blurb: "Tencent's flagship 770B open-weight model for coding, office work and research, with a 1M-token context and image and video understanding.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "inkling-2-mini",
+    blurb: "Thinking Machines' small open-weights model: 26B parameters, 5.4B active, with looped layers for more computation per token.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~19.0 GB", sizeMB: 19019 },
+      { tag: "26b-a5b", size: "~19.0 GB", sizeMB: 19019 },
+    ]
+  },
+  {
+    name: "inkling-2-small",
+    blurb: "594B Mixture-of-Experts model (17B active) with image input and up to 1M tokens of context, built for agentic coding and knowledge work.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~397 GB", sizeMB: 396845 },
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+      { tag: "594b-a17b", size: "~397 GB", sizeMB: 396845 },
+    ]
+  },
+  {
+    name: "kimi-k3.1-pro",
+    blurb: "Kimi K3.1 Pro is an open-weight, natively multimodal agentic model and our most capable 3T-class model to date, with a 1M-token context window and major gains in coding, 3D creation, financial research, and factual accuracy.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "medgemma2",
+    blurb: "Google's most advanced open model for health AI, built for real-world clinical workflows.",
+    params: "E4B–26B",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~6.6 GB", sizeMB: 6641 },
+      { tag: "e4b", size: "~6.6 GB", sizeMB: 6641 },
+      { tag: "26b", size: "~18.7 GB", sizeMB: 18741 },
+      { tag: "26b-a4b", size: "~18.7 GB", sizeMB: 18741 },
+    ]
+  },
+  {
+    name: "mimo-v2.6",
+    blurb: "MiMo-V2.6-Distill-Qwen-9B is Xiaomi MiMo’s 9B model for code and agent workflows",
+    params: "9B",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~6.6 GB", sizeMB: 6551 },
+      { tag: "9b", size: "~6.6 GB", sizeMB: 6551 },
+    ]
+  },
+  {
+    name: "mimo-v2.6-flash",
+    blurb: "Xiaomi's efficiency-balanced MiMo-V2.6 checkpoint, with 309B total parameters, 15B active, omnimodal input, and a 1M token context.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "mimo-v2.6-pro",
+    blurb: "Xiaomi's flagship MiMo-V2.6 checkpoint, with 1.02T total parameters, 42B active, omnimodal input, and a 1M token context.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "cloud", size: "cloud", sizeMB: 0 },
+    ]
+  },
+  {
+    name: "mistral-5-flash",
+    blurb: "Mistral's 422B open-weight model for agentic and coding work, with 24.1B active parameters, a 1M-token context and text and image input.",
+    params: "",
+    cats: ["chat", "reasoning"],
+    variants: [
+      { tag: "latest", size: "~232 GB", sizeMB: 232271 },
+      { tag: "422b-a24b", size: "~232 GB", sizeMB: 232271 },
+    ]
+  },
+  {
+    name: "mistral-5-nano",
+    blurb: "Mistral's 95B open-weight model with 6.7B active parameters, a 1M-token context and text and image input.",
+    params: "",
+    cats: ["chat", "reasoning"],
+    variants: [
+      { tag: "latest", size: "~53 GB", sizeMB: 53016 },
+      { tag: "95b-a7b", size: "~53 GB", sizeMB: 53016 },
+    ]
+  },
+  {
+    name: "molmo3",
+    blurb: "Ai2's fully open vision-language model, with stronger multi-image, 3D and spatial understanding.",
+    params: "4B–8B",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~4.5 GB", sizeMB: 4541 },
+      { tag: "4b", size: "~4.5 GB", sizeMB: 4541 },
+      { tag: "8b", size: "~7.4 GB", sizeMB: 7417 },
+    ]
+  },
+  {
+    name: "molmoweb2",
+    blurb: "Ai2's open browser agents, in four sizes from 2B to 27B, that complete tasks on websites by reading screenshots.",
+    params: "2B–27B",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~3.4 GB", sizeMB: 3417 },
+      { tag: "2b", size: "~2.0 GB", sizeMB: 1957 },
+      { tag: "4b", size: "~3.4 GB", sizeMB: 3417 },
+      { tag: "9b", size: "~6.6 GB", sizeMB: 6603 },
+      { tag: "27b", size: "~17.7 GB", sizeMB: 17673 },
+    ]
+  },
+  {
+    name: "muse-glimmer-1.5",
+    blurb: "Meta's open model for coding and agents that runs on a single 24 GB GPU or a 32 GB Mac, with image input and a 1M-token context.",
+    params: "30B",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~19.2 GB", sizeMB: 19235 },
+      { tag: "30b", size: "~19.2 GB", sizeMB: 19235 },
+    ]
+  },
+  {
+    name: "nemotron-3.5-decision",
+    blurb: "NVIDIA's open 8B decision model returns choices, yes/no probabilities, and scores for the questions you supply",
+    params: "8B",
+    cats: ["chat"],
+    variants: [
+      { tag: "latest", size: "~8.9 GB", sizeMB: 8860 },
+      { tag: "8b", size: "~8.9 GB", sizeMB: 8860 },
+    ]
+  },
+  {
+    name: "pplx-decider-flash",
+    blurb: "pplx-decider-flash is a 4B decision model from Perplexity, built on Qwen3.5-4B",
+    params: "4B",
+    cats: ["chat", "vision"],
+    variants: [
+      { tag: "latest", size: "~5.6 GB", sizeMB: 5646 },
+      { tag: "4b", size: "~5.6 GB", sizeMB: 5646 },
+    ]
+  },
+  {
+    name: "qwen4",
+    blurb: "Qwen 4 is Alibaba's newest open model, is fast and efficient, built for long, multi-step work like coding, agents and everyday knowledge tasks.",
+    params: "",
+    cats: ["chat", "reasoning", "vision"],
+    variants: [
+      { tag: "latest", size: "~37 GB", sizeMB: 36981 },
+      { tag: "35b-a3b", size: "~37 GB", sizeMB: 36981 },
+    ]
+  },
+  {
+    name: "ripple-preview",
+    blurb: "65B dense model built for agentic coding, with up to 1M tokens of context.",
+    params: "65B",
+    cats: ["chat", "reasoning"],
+    variants: [
+      { tag: "latest", size: "~39 GB", sizeMB: 38799 },
+      { tag: "65b", size: "~39 GB", sizeMB: 38799 },
     ]
   },
 ];
