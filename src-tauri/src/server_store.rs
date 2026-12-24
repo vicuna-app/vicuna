@@ -27,7 +27,7 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ];
 const CHAT_MIGRATIONS: &[&str] = &["forked_from TEXT", "fork_from_index INTEGER", "model TEXT", "mode TEXT", "workspace TEXT", "goal TEXT", "updated_at INTEGER", "extra TEXT", "rev INTEGER", "server_recorded INTEGER"];
-const MSG_MIGRATIONS: &[&str] = &["images TEXT", "gen_ms REAL", "gen_tps REAL", "summary INTEGER", "gen_cost REAL", "workspace TEXT", "context_cleared INTEGER", "created_at INTEGER"];
+const MSG_MIGRATIONS: &[&str] = &["images TEXT", "gen_ms REAL", "gen_tps REAL", "summary INTEGER", "gen_cost REAL", "workspace TEXT", "context_cleared INTEGER", "created_at INTEGER", "image_refs TEXT"];
 
 /// Open (creating if needed) a server database at `path`.
 pub async fn open(path: &Path) -> Result<SqlitePool, String> {
@@ -45,6 +45,14 @@ pub async fn open(path: &Path) -> Result<SqlitePool, String> {
         .await
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     init_schema(&pool).await?;
+    // rows from older versions: in the background, a photo-heavy database takes
+    // a while and loads work without it (`load_light` falls back)
+    let bg = pool.clone();
+    tokio::spawn(async move {
+        if let Err(e) = fill_image_refs(&bg).await {
+            eprintln!("vicuna: photo index: {e}");
+        }
+    });
     Ok(pool)
 }
 
@@ -81,8 +89,22 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), String> {
     for col in MSG_MIGRATIONS {
         let _ = sqlx::query(&format!("ALTER TABLE messages ADD COLUMN {col}")).execute(pool).await;
     }
+    for q in MSG_INDEXES {
+        sqlx::query(q).execute(pool).await.map_err(|e| format!("schema: {e}"))?;
+    }
     Ok(())
 }
+
+/// Pictures sit inline in `messages.images` (megabytes each), and SQLite has to
+/// walk a row's whole payload to reach any column stored after them. These
+/// indexes answer everything but the text without touching the pictures:
+/// `idx_messages_light` covers the small columns, `idx_messages_image_refs`
+/// finds pictures by reference and rows whose references are not filled in yet
+/// (`image_refs` NULL: written by an older version).
+const MSG_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_messages_light ON messages(chat_id, idx, image_refs, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_image_refs ON messages(chat_id, image_refs) WHERE images IS NOT NULL",
+];
 
 const CHAT_COLS: &str = "id, title, created_at, forked_from, fork_from_index, mode, workspace, goal, updated_at, extra, rev";
 
@@ -165,7 +187,8 @@ pub async fn load_chat_list(pool: &SqlitePool) -> Result<Value, String> {
         pool,
         &format!("SELECT {CHAT_COLS} FROM chats ORDER BY COALESCE(updated_at, created_at) DESC, id ASC"),
         &format!(
-            "SELECT chat_id, role, substr(content, 1, {LIST_PREVIEW_CHARS}) AS content, model, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages ORDER BY chat_id, idx"
+            "SELECT a.chat_id, b.role, substr(b.content, 1, {LIST_PREVIEW_CHARS}) AS content, b.model, a.gen_ms, a.gen_tps, a.summary, a.gen_cost, a.workspace, a.context_cleared, a.created_at \
+             FROM messages a INDEXED BY idx_messages_light CROSS JOIN messages b ON b.id = a.id ORDER BY a.chat_id, a.idx"
         ),
     )
     .await?;
@@ -265,6 +288,7 @@ async fn load_chats_with_queries(pool: &SqlitePool, chats_sql: &str, messages_sq
 #[derive(Debug, Default)]
 pub struct MergeOutcome {
     pub revs: std::collections::HashMap<String, i64>,
+    /// pictures as references (`load_chat_light`)
     pub conflicts: Vec<Value>,
 }
 
@@ -274,25 +298,126 @@ impl MergeOutcome {
     }
 }
 
+/// References of a row's stored `images` JSON, as `image_refs` JSON.
+fn refs_json(images: &[String]) -> String {
+    let refs: Vec<String> = images.iter().map(|x| if is_image_ref(x) { x.clone() } else { image_ref(x) }).collect();
+    serde_json::to_string(&refs).unwrap_or_default()
+}
+
+/// The pictures of one message row (none when the row is gone).
+async fn row_images(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let raw: Option<Option<String>> = sqlx::query_scalar("SELECT images FROM messages WHERE id = $1").bind(id).fetch_optional(conn).await?;
+    Ok(raw.flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+}
+
+/// Fill in `image_refs` for a row an older version wrote.
+async fn backfill_row(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<(), sqlx::Error> {
+    let refs = refs_json(&row_images(&mut *conn, id).await?);
+    sqlx::query("UPDATE messages SET image_refs = $2 WHERE id = $1 AND image_refs IS NULL").bind(id).bind(refs).execute(conn).await?;
+    Ok(())
+}
+
+async fn pending_image_rows(conn: &mut sqlx::SqliteConnection, chat_id: Option<&str>) -> Result<Vec<i64>, sqlx::Error> {
+    match chat_id {
+        Some(c) => {
+            sqlx::query_scalar("SELECT id FROM messages INDEXED BY idx_messages_image_refs WHERE images IS NOT NULL AND chat_id = $1 AND image_refs IS NULL")
+                .bind(c)
+                .fetch_all(conn)
+                .await
+        }
+        None => {
+            sqlx::query_scalar("SELECT id FROM messages INDEXED BY idx_messages_image_refs WHERE images IS NOT NULL AND image_refs IS NULL")
+                .fetch_all(conn)
+                .await
+        }
+    }
+}
+
+/// Every row an older version wrote, one short transaction each so other
+/// writers never wait for the whole pass.
+async fn fill_image_refs(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let ids = pending_image_rows(&mut *pool.acquire().await?, None).await?;
+    for id in ids {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        backfill_row(&mut tx, id).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// A chat's messages without their pictures: the small columns come from the
+/// covering index, the text columns precede `images` in the row.
+const LIGHT_MSGS: &str = "SELECT a.id, a.idx, b.role, b.content, b.thinking, b.model, a.image_refs, a.gen_ms, a.gen_tps, a.summary, a.gen_cost, a.workspace, a.context_cleared, a.created_at \
+     FROM messages a INDEXED BY idx_messages_light CROSS JOIN messages b ON b.id = a.id WHERE a.chat_id = $1 ORDER BY a.idx";
+
+/// Does the stored row (from `LIGHT_MSGS`) already hold message `m` at `i`?
+fn same_row(r: &sqlx::sqlite::SqliteRow, i: usize, m: &crate::MsgSaveRow, refs: Option<&str>) -> bool {
+    let text = |k: &str| r.try_get::<Option<String>, _>(k).ok().flatten();
+    let num = |k: &str| r.try_get::<Option<f64>, _>(k).ok().flatten();
+    let int = |k: &str| r.try_get::<Option<i64>, _>(k).ok().flatten();
+    int("idx") == Some(i as i64)
+        && int("created_at") == m.created_at
+        && int("summary") == m.summary.map(i64::from)
+        && int("context_cleared") == m.context_cleared.map(i64::from)
+        && num("gen_ms") == m.gen_ms
+        && num("gen_tps") == m.gen_tps
+        && num("gen_cost") == m.gen_cost
+        && text("image_refs").as_deref() == refs
+        && text("role").as_deref() == Some(m.role.as_str())
+        && text("model") == m.model
+        && text("workspace") == m.workspace
+        && text("content").as_deref() == Some(m.content.as_str())
+        && text("thinking").as_deref() == Some(m.thinking.as_str())
+}
+
+/// Make the chat's stored messages equal `messages`, writing only the rows
+/// that differ. Rewriting all of them cost a photo-heavy session its full
+/// picture data on every save: each 2 s checkpoint of a turn, each /clear.
 async fn insert_messages<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Sqlite>,
     chat_id: &str,
     messages: &[crate::MsgSaveRow],
 ) -> Result<(), sqlx::Error> {
+    for id in pending_image_rows(tx, Some(chat_id)).await? {
+        backfill_row(tx, id).await?;
+    }
+    let old = sqlx::query(LIGHT_MSGS).bind(chat_id).fetch_all(&mut **tx).await?;
+    let refs: Vec<Option<String>> =
+        messages.iter().map(|m| m.images.as_ref().filter(|v| !v.is_empty()).map(|v| refs_json(v))).collect();
+    let changed: Vec<usize> = (0..messages.len())
+        .filter(|&i| !old.get(i).is_some_and(|r| same_row(r, i, &messages[i], refs[i].as_deref())))
+        .collect();
     // windows that loaded the chat with `lazyImages` send image references
     // back: swap each for the stored bytes BEFORE the old rows are deleted,
     // so a save can never replace a picture with its placeholder
-    let resolved = resolve_image_refs(tx, chat_id, messages).await?;
-    sqlx::query("DELETE FROM messages WHERE chat_id = $1").bind(chat_id).execute(&mut **tx).await?;
-    for (i, m) in messages.iter().enumerate() {
-        let imgs = m.images.as_ref().map(|v| {
-            v.iter()
-                .filter_map(|x| if is_image_ref(x) { resolved.get(x.as_str()).cloned() } else { Some(x.clone()) })
-                .collect::<Vec<String>>()
-        });
-        let images = imgs.filter(|v| !v.is_empty()).map(|v| serde_json::to_string(&v).unwrap_or_default());
+    let wanted: std::collections::HashSet<&str> = changed
+        .iter()
+        .flat_map(|&i| messages[i].images.iter().flatten())
+        .map(String::as_str)
+        .filter(|s| is_image_ref(s))
+        .collect();
+    let resolved = find_images(tx, Some(chat_id), &wanted).await?;
+    for r in changed.iter().filter_map(|&i| old.get(i)).chain(old.iter().skip(messages.len())) {
+        sqlx::query("DELETE FROM messages WHERE id = $1").bind(r.try_get::<i64, _>("id")?).execute(&mut **tx).await?;
+    }
+    for i in changed {
+        let m = &messages[i];
+        let imgs: Vec<&str> = m
+            .images
+            .iter()
+            .flatten()
+            .filter_map(|x| if is_image_ref(x) { resolved.get(x.as_str()).map(String::as_str) } else { Some(x.as_str()) })
+            .collect();
+        let (images, image_refs) = if imgs.is_empty() {
+            (None, None)
+        } else {
+            let kept: Vec<&str> =
+                m.images.iter().flatten().map(String::as_str).filter(|x| !is_image_ref(x) || resolved.contains_key(*x)).collect();
+            let kept: Vec<String> = kept.into_iter().map(|x| if is_image_ref(x) { x.to_string() } else { image_ref(x) }).collect();
+            (Some(serde_json::to_string(&imgs).unwrap_or_default()), Some(serde_json::to_string(&kept).unwrap_or_default()))
+        };
         sqlx::query(
-            "INSERT INTO messages (chat_id, role, content, thinking, model, idx, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            "INSERT INTO messages (chat_id, role, content, thinking, model, idx, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at, image_refs) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(chat_id)
         .bind(&m.role)
@@ -303,11 +428,12 @@ async fn insert_messages<'c>(
         .bind(images)
         .bind(m.gen_ms)
         .bind(m.gen_tps)
-        .bind(m.summary.map(|b| if b { 1 } else { 0 }))
+        .bind(m.summary.map(i64::from))
         .bind(m.gen_cost)
         .bind(&m.workspace)
         .bind(m.context_cleared.map(i64::from))
         .bind(m.created_at)
+        .bind(image_refs)
         .execute(&mut **tx)
         .await?;
     }
@@ -348,44 +474,56 @@ pub fn lazy_images(chat: &mut Value) {
     }
 }
 
-/// Stored images (data URLs) keyed by reference: this chat's first, every
-/// chat's when `everywhere` (a reference copied from another session).
-async fn stored_images<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(
-    ex: E,
+/// Stored pictures (data URLs) by reference: from `chat_id` first, then from
+/// any chat (a message copied over from another session). Only the rows that
+/// hold a wanted picture are read.
+async fn find_images(
+    conn: &mut sqlx::SqliteConnection,
     chat_id: Option<&str>,
+    wanted: &std::collections::HashSet<&str>,
 ) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
-    let rows: Vec<Option<String>> = match chat_id {
-        Some(id) => sqlx::query_scalar("SELECT images FROM messages WHERE chat_id = $1 AND images IS NOT NULL").bind(id).fetch_all(ex).await?,
-        None => sqlx::query_scalar("SELECT images FROM messages WHERE images IS NOT NULL").fetch_all(ex).await?,
-    };
-    let mut out = std::collections::HashMap::new();
-    for raw in rows.into_iter().flatten() {
-        if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
-            for d in list {
-                if !is_image_ref(&d) {
-                    out.insert(image_ref(&d), d);
+    let mut found = std::collections::HashMap::new();
+    let scopes = if chat_id.is_some() { vec![chat_id, None] } else { vec![None] };
+    for scope in scopes {
+        if wanted.iter().all(|r| found.contains_key(*r)) {
+            break;
+        }
+        let rows: Vec<(i64, String)> = match scope {
+            Some(c) => {
+                sqlx::query_as("SELECT id, image_refs FROM messages INDEXED BY idx_messages_image_refs WHERE images IS NOT NULL AND chat_id = $1 AND image_refs IS NOT NULL")
+                    .bind(c)
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+            None => {
+                sqlx::query_as("SELECT id, image_refs FROM messages INDEXED BY idx_messages_image_refs WHERE images IS NOT NULL AND image_refs IS NOT NULL")
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+        };
+        for (id, refs) in rows {
+            let refs: Vec<String> = serde_json::from_str(&refs).unwrap_or_default();
+            if !refs.iter().any(|r| wanted.contains(r.as_str()) && !found.contains_key(r)) {
+                continue;
+            }
+            for (r, d) in refs.into_iter().zip(row_images(&mut *conn, id).await?) {
+                if wanted.contains(r.as_str()) && !is_image_ref(&d) {
+                    found.insert(r, d);
+                }
+            }
+        }
+        // rows the background pass has not reached yet: hash them to compare
+        if !wanted.iter().all(|r| found.contains_key(*r)) {
+            for id in pending_image_rows(&mut *conn, scope).await? {
+                for d in row_images(&mut *conn, id).await? {
+                    let r = image_ref(&d);
+                    if wanted.contains(r.as_str()) && !is_image_ref(&d) {
+                        found.insert(r, d);
+                    }
                 }
             }
         }
     }
-    Ok(out)
-}
-
-async fn resolve_image_refs<'c>(
-    tx: &mut sqlx::Transaction<'c, sqlx::Sqlite>,
-    chat_id: &str,
-    messages: &[crate::MsgSaveRow],
-) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
-    let wanted: std::collections::HashSet<&str> =
-        messages.iter().flat_map(|m| m.images.iter().flatten()).map(String::as_str).filter(|s| is_image_ref(s)).collect();
-    if wanted.is_empty() {
-        return Ok(Default::default());
-    }
-    let mut found = stored_images(&mut **tx, Some(chat_id)).await?;
-    if wanted.iter().any(|r| !found.contains_key(*r)) {
-        found = stored_images(&mut **tx, None).await?;
-    }
-    found.retain(|k, _| wanted.contains(k.as_str()));
     Ok(found)
 }
 
@@ -393,11 +531,52 @@ async fn resolve_image_refs<'c>(
 /// every chat (a message copied over from another session).
 pub async fn load_chat_image(pool: &SqlitePool, id: &str, r: &str) -> Result<Option<String>, String> {
     let err = |e: sqlx::Error| format!("load image: {e}");
-    let mine = stored_images(pool, Some(id)).await.map_err(err)?;
-    if let Some(d) = mine.get(r) {
-        return Ok(Some(d.clone()));
+    let mut conn = pool.acquire().await.map_err(err)?;
+    let wanted = std::collections::HashSet::from([r]);
+    Ok(find_images(&mut conn, Some(id), &wanted).await.map_err(err)?.remove(r))
+}
+
+/// Swap the picture references in `messages` (from `load_chat_light`) back for
+/// the stored bytes; one that no longer resolves is dropped.
+pub async fn hydrate_images(pool: &SqlitePool, chat_id: &str, messages: &mut [Value]) -> Result<(), String> {
+    let refs: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m["images"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| is_image_ref(s))
+        .map(String::from)
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
     }
-    Ok(stored_images(pool, None).await.map_err(err)?.remove(r))
+    let err = |e: sqlx::Error| format!("load images: {e}");
+    let mut conn = pool.acquire().await.map_err(err)?;
+    let found = find_images(&mut conn, Some(chat_id), &refs.iter().map(String::as_str).collect()).await.map_err(err)?;
+    for m in messages {
+        if let Some(imgs) = m.get_mut("images").and_then(Value::as_array_mut) {
+            imgs.retain_mut(|x| match x.as_str().filter(|s| is_image_ref(s)) {
+                None => true,
+                Some(r) => match found.get(r) {
+                    Some(d) => {
+                        *x = Value::String(d.clone());
+                        true
+                    }
+                    None => false,
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `hydrate_images` over a whole loaded chat (no-op for null).
+pub async fn hydrate_chat(pool: &SqlitePool, chat: &mut Value) -> Result<(), String> {
+    let id = chat["id"].as_str().unwrap_or("").to_string();
+    match chat.get_mut("messages").and_then(Value::as_array_mut) {
+        Some(msgs) => hydrate_images(pool, &id, msgs).await,
+        None => Ok(()),
+    }
 }
 
 /// Replace the given chats (row + every message) and delete `deleted`, in one
@@ -492,7 +671,7 @@ pub(crate) async fn merge_chats(
     }
     tx.commit().await.map_err(err)?;
     for id in refused {
-        if let Some(c) = load_chat(pool, &id).await? {
+        if let Some(c) = load_chat_light(pool, &id).await? {
             out.conflicts.push(c);
         }
     }
@@ -522,12 +701,18 @@ pub async fn load_chat(pool: &SqlitePool, id: &str) -> Result<Option<Value>, Str
     Ok(Some(chat_json(&r, msgs.iter().map(message_json).collect())))
 }
 
-/// One chat with only its last `tail` messages, plus `messageOffset` (how
-/// many earlier messages were left out) and `messageCount`. A long session
-/// opens on its tail at once; the full copy follows in the background.
-pub async fn load_chat_tail(pool: &SqlitePool, id: &str, tail: i64) -> Result<Option<Value>, String> {
+/// `load_chat` with every picture as a reference, without reading the
+/// pictures. Safe to write back (`insert_messages` keeps the stored bytes);
+/// `hydrate_images` restores the bytes for whoever needs them.
+pub async fn load_chat_light(pool: &SqlitePool, id: &str) -> Result<Option<Value>, String> {
+    load_light(pool, id, None).await
+}
+
+async fn load_light(pool: &SqlitePool, id: &str, tail: Option<i64>) -> Result<Option<Value>, String> {
     let err = |e: sqlx::Error| format!("load chat: {e}");
     let mut tx = pool.begin().await.map_err(err)?;
+    // same transaction as the rows, so a row can't change in between
+    let pending = pending_image_rows(&mut tx, Some(id)).await.map_err(err)?;
     let Some(r) = sqlx::query(&format!("SELECT {CHAT_COLS} FROM chats WHERE id = $1"))
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -536,25 +721,56 @@ pub async fn load_chat_tail(pool: &SqlitePool, id: &str, tail: i64) -> Result<Op
     else {
         return Ok(None);
     };
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE chat_id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(err)?;
-    let mut msgs = sqlx::query(
-        "SELECT role, content, thinking, model, images, gen_ms, gen_tps, summary, gen_cost, workspace, context_cleared, created_at FROM messages WHERE chat_id = $1 ORDER BY idx DESC LIMIT $2",
-    )
-    .bind(id)
-    .bind(tail.max(1))
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(err)?;
+    let mut total = 0i64;
+    let mut msgs = match tail {
+        None => sqlx::query(LIGHT_MSGS).bind(id).fetch_all(&mut *tx).await.map_err(err)?,
+        Some(n) => {
+            total = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE chat_id = $1").bind(id).fetch_one(&mut *tx).await.map_err(err)?;
+            sqlx::query(&format!("{LIGHT_MSGS} DESC LIMIT $2")).bind(id).bind(n.max(1)).fetch_all(&mut *tx).await.map_err(err)?
+        }
+    };
+    // rows the background pass has not reached yet: hash their pictures now
+    let mut late = std::collections::HashMap::new();
+    for m in &msgs {
+        let row: i64 = m.try_get("id").map_err(err)?;
+        if pending.contains(&row) {
+            late.insert(row, refs_json(&row_images(&mut tx, row).await.map_err(err)?));
+        }
+    }
     tx.commit().await.map_err(err)?;
-    msgs.reverse();
-    let mut chat = chat_json(&r, msgs.iter().map(message_json).collect());
-    chat["messageOffset"] = Value::from(total - msgs.len() as i64);
-    chat["messageCount"] = Value::from(total);
+    if tail.is_some() {
+        msgs.reverse();
+    }
+    let rows = msgs
+        .iter()
+        .map(|m| {
+            let mut o = message_json(m);
+            let refs = m
+                .try_get::<Option<String>, _>("image_refs")
+                .ok()
+                .flatten()
+                .or_else(|| late.remove(&m.try_get::<i64, _>("id").unwrap_or_default()));
+            if let Some(refs) = refs.and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_array) {
+                o["images"] = refs;
+            }
+            o
+        })
+        .collect::<Vec<_>>();
+    let sent = rows.len() as i64;
+    let mut chat = chat_json(&r, rows);
+    if tail.is_some() {
+        chat["messageOffset"] = Value::from(total - sent);
+        chat["messageCount"] = Value::from(total);
+    }
     Ok(Some(chat))
+}
+
+/// One chat with only its last `tail` messages, plus `messageOffset` (how
+/// many earlier messages were left out) and `messageCount`. A long session
+/// opens on its tail at once; the full copy follows in the background.
+/// Pictures come as references, like `load_chat_light`.
+pub async fn load_chat_tail(pool: &SqlitePool, id: &str, tail: i64) -> Result<Option<Value>, String> {
+    load_light(pool, id, Some(tail)).await
 }
 
 /// The server's own writer (Work turns recorded while no window may be
@@ -987,6 +1203,103 @@ mod tests {
         bad["messages"][0]["images"] = json!(["vicuna-img:00000000000000000000000000000000"]);
         merge_json(&pool, &json!([bad]), vec![], &Default::default()).await.unwrap();
         assert!(load_chat(&pool, "r").await.unwrap().unwrap()["messages"][0].get("images").map_or(true, |v| v.is_null()));
+    }
+
+    async fn row_ids(pool: &SqlitePool, chat: &str) -> Vec<i64> {
+        sqlx::query_scalar("SELECT id FROM messages WHERE chat_id = $1 ORDER BY idx").bind(chat).fetch_all(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn saving_writes_only_the_rows_that_changed() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init_schema(&pool).await.unwrap();
+        let a = "data:image/png;base64,AAAA";
+        let mut chat = row("p", "P", &[("user", "one"), ("assistant", "r1"), ("user", "two"), ("assistant", "r2")]);
+        chat["messages"][0]["images"] = json!([a]);
+        chat["messages"][1]["genMs"] = json!(12.5);
+        merge_json(&pool, &json!([chat]), vec![], &Default::default()).await.unwrap();
+        let before = row_ids(&pool, "p").await;
+
+        // /clear: one appended marker, the photo row is not rewritten
+        let mut light = load_chat_light(&pool, "p").await.unwrap().unwrap();
+        assert!(!light.to_string().contains("base64"));
+        light["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": "", "contextCleared": true}));
+        write_messages(&pool, "p", light["messages"].as_array().unwrap(), None).await.unwrap();
+        let after = row_ids(&pool, "p").await;
+        assert_eq!(after[..4], before[..]);
+        assert_eq!(after.len(), 5);
+
+        // saving the bytes instead of the reference is the same picture
+        let full = load_chat(&pool, "p").await.unwrap().unwrap();
+        assert_eq!(full["messages"][0]["images"], json!([a]));
+        write_messages(&pool, "p", full["messages"].as_array().unwrap(), None).await.unwrap();
+        assert_eq!(row_ids(&pool, "p").await, after);
+
+        // an edit replaces its own row; a shorter transcript drops the rest
+        let mut msgs = light["messages"].as_array().unwrap()[..3].to_vec();
+        msgs[1]["content"] = json!("edited");
+        write_messages(&pool, "p", &msgs, None).await.unwrap();
+        let ids = row_ids(&pool, "p").await;
+        assert_eq!((ids[0], ids[2], ids.len()), (before[0], before[2], 3));
+        assert_ne!(ids[1], before[1]);
+        let mut full = load_chat(&pool, "p").await.unwrap().unwrap();
+        assert_eq!(full["messages"][0]["images"], json!([a]));
+        assert_eq!(full["messages"][1]["content"], "edited");
+        assert_eq!(full["messages"][1]["genMs"], 12.5);
+
+        // the light load equals the full one with its pictures swapped
+        let mut light = load_chat_light(&pool, "p").await.unwrap().unwrap();
+        let hydrated = {
+            let mut c = light.clone();
+            hydrate_chat(&pool, &mut c).await.unwrap();
+            c
+        };
+        assert_eq!(hydrated, full);
+        lazy_images(&mut full);
+        assert_eq!(light, full);
+        light["messages"][0]["images"] = json!(["vicuna-img:gone"]);
+        hydrate_chat(&pool, &mut light).await.unwrap();
+        assert_eq!(light["messages"][0]["images"], json!([]), "a lost picture is dropped, never sent as a reference");
+    }
+
+    #[tokio::test]
+    async fn pictures_written_by_older_versions_get_references() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init_schema(&pool).await.unwrap();
+        let (a, b) = ("data:image/png;base64,AAAA", "data:image/png;base64,BBBB");
+        for id in ["old", "other"] {
+            sqlx::query("INSERT INTO chats (id, title, created_at) VALUES ($1, 'Old', 1)").bind(id).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO messages (chat_id, role, content, idx, images) VALUES ('old', 'user', 'x', 0, $1), ('old', 'assistant', 'y', 1, NULL), ('other', 'user', 'z', 0, $2)")
+            .bind(json!([a]).to_string())
+            .bind(json!([b]).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let light = load_chat_tail(&pool, "old", 2).await.unwrap().unwrap();
+        assert_eq!(light["messages"][0]["images"], json!([image_ref(a)]));
+        assert_eq!((light["messageOffset"].as_i64(), light["messageCount"].as_i64()), (Some(0), Some(2)));
+        assert_eq!(load_chat_image(&pool, "old", &image_ref(a)).await.unwrap().as_deref(), Some(a));
+        // found in another, still unreferenced, session
+        assert_eq!(load_chat_image(&pool, "old", &image_ref(b)).await.unwrap().as_deref(), Some(b));
+        assert_eq!(load_chat_image(&pool, "old", "vicuna-img:nope").await.unwrap(), None);
+        // none of those reads wrote anything; the background pass does, once
+        let pending = async || pending_image_rows(&mut *pool.acquire().await.unwrap(), None).await.unwrap().len();
+        assert_eq!(pending().await, 2);
+        fill_image_refs(&pool).await.unwrap();
+        assert_eq!(pending().await, 0);
+        assert_eq!(load_chat_light(&pool, "old").await.unwrap().unwrap()["messages"], light["messages"]);
+        assert_eq!(load_chat_image(&pool, "old", &image_ref(b)).await.unwrap().as_deref(), Some(b));
+    }
+
+    #[tokio::test]
+    async fn light_loads_read_small_columns_from_the_index_alone() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init_schema(&pool).await.unwrap();
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {LIGHT_MSGS}")).bind("x").fetch_all(&pool).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|r| r.get("detail")).collect();
+        assert!(plan[0].contains("COVERING INDEX idx_messages_light"), "{plan:?}");
+        assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     #[tokio::test]

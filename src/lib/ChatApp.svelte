@@ -3437,7 +3437,7 @@
     if (!serverPersist) return false;
     await serverSavesIdle();
     try {
-      const raw = await invokeOrBridge<any>(action, args);
+      const raw = await invokeOrBridge<any>(action, { ...args, lazyImages: true });
       if (!raw || typeof raw.id !== "string") return null;
       const fresh = adoptServerChat(raw);
       if (action === "session_update" && (serverChatFeeds.has(fresh.id) || workRunningIds.includes(fresh.id))) {
@@ -5416,7 +5416,7 @@
     error = null;
     try {
       const result = await invokeOrBridge<{ chat?: unknown; notice?: string }>(action, {
-        id: chat.id, baseRev: serverSaveRow(chat)?.baseRev, ...args
+        id: chat.id, baseRev: serverSaveRow(chat)?.baseRev, lazyImages: true, ...args
       });
       if (result.chat && chats.some((c) => c.id === chat.id)) {
         adoptChatTurn(result.chat);

@@ -730,7 +730,7 @@ function createServerBackend(keyScope: string | null): Backend {
     }
     const deleted = [...sent.keys()].filter((id) => !current.has(id));
     if (changed.length === 0 && deleted.length === 0) return;
-    const out = await invokeOrBridge<any>("chats_merge", { chats: changed.map(withRev), deleted });
+    const out = await invokeOrBridge<any>("chats_merge", { chats: changed.map(withRev), deleted, lazyImages: true });
     const written: Record<string, number> = out && typeof out === "object" && out.revs ? out.revs : {};
     const hasRevs = !!(out && typeof out === "object" && out.revs);
     for (const it of changed) {

@@ -257,6 +257,21 @@ fn arg_str(args: &serde_json::Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing arg {key}"))
 }
 
+/// The client resolves picture references itself (`chat_image`).
+fn lazy_images(args: &serde_json::Value) -> bool {
+    args.get("lazyImages").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// A session action's result (the session, or `{chat}`) carries picture
+/// references. Clients that don't ask for `lazyImages` get the bytes.
+async fn with_images(st: &BridgeState, args: &serde_json::Value, mut out: serde_json::Value) -> Result<serde_json::Value, String> {
+    if let (false, Some(db)) = (lazy_images(args), &st.db) {
+        let chat = if out.get("chat").is_some_and(|c| c.is_object()) { &mut out["chat"] } else { &mut out };
+        crate::server_store::hydrate_chat(db, chat).await?;
+    }
+    Ok(out)
+}
+
 fn arg_opt_str(args: &serde_json::Value, key: &str) -> Option<String> {
     args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
@@ -332,7 +347,7 @@ async fn dispatch(
                 return Err(engine.missing_message());
             }
             let model = arg_opt_str(args, "model");
-            let messages: Vec<ChatMessage> =
+            let mut messages: Vec<ChatMessage> =
                 serde_json::from_value(args.get("messages").cloned().unwrap_or_default())
                     .map_err(|e| format!("bad messages: {e}"))?;
             let session_id = arg_opt_str(args, "sessionId");
@@ -362,6 +377,7 @@ async fn dispatch(
                 let mut msgs: Vec<serde_json::Value> = row.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
                 let idx = args.get("persistIndex").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(msgs.len().saturating_sub(1));
                 if idx < msgs.len() {
+                    turns::restore_prompt_images(db, sid, &msgs[..idx], &mut messages).await?;
                     if msgs[idx].get("workspace").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty() {
                         if let Some(ws) = args.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                             msgs[idx]["workspace"] = serde_json::json!(ws);
@@ -403,12 +419,14 @@ async fn dispatch(
         }
         // a window reopening a session with a live server turn: the recorded
         // transcript so far + the channel to keep following
-        "work_agent_attach" => Ok(turns::attach(
-            st,
-            &s("sessionId")?,
-            args.get("lazyImages").and_then(|v| v.as_bool()) == Some(true),
-            args.get("peek").and_then(|v| v.as_bool()) == Some(true),
-        )),
+        "work_agent_attach" => {
+            let (sid, lazy) = (s("sessionId")?, lazy_images(args));
+            let mut out = turns::attach(st, &sid, lazy, args.get("peek").and_then(|v| v.as_bool()) == Some(true));
+            if let (false, Some(db), Some(msgs)) = (lazy, &st.db, out.pointer_mut("/snapshot/messages").and_then(|m| m.as_array_mut())) {
+                crate::server_store::hydrate_images(db, &sid, msgs).await?;
+            }
+            Ok(out)
+        }
         "work_engine_info" => Ok(serde_json::to_value(crate::work_engine::engines_info().await)
             .map_err(|e| e.to_string())?),
         "work_engine_select" => Ok(serde_json::to_value(
@@ -804,7 +822,12 @@ async fn dispatch(
             let _write = st.chat_lock.lock().await;
             let db = st.db.as_ref().ok_or("This bridge stores no chats (run `vicuna serve`).")?;
             let chats = args.get("chats").cloned().unwrap_or(serde_json::Value::Array(vec![]));
-            let out = crate::server_store::merge_json(db, &chats, arg_str_list(args, "deleted"), &turns::live_sessions(st)).await?;
+            let mut out = crate::server_store::merge_json(db, &chats, arg_str_list(args, "deleted"), &turns::live_sessions(st)).await?;
+            if !lazy_images(args) {
+                for c in &mut out.conflicts {
+                    crate::server_store::hydrate_chat(db, c).await?;
+                }
+            }
             Ok(out.to_json())
         }
         "chats_get" => {
@@ -813,11 +836,11 @@ async fn dispatch(
             let tail = args.get("tail").and_then(|v| v.as_i64()).filter(|n| *n > 0);
             let chat = match tail {
                 Some(n) => crate::server_store::load_chat_tail(db, &id, n).await?,
-                None => crate::server_store::load_chat(db, &id).await?,
+                None => crate::server_store::load_chat_light(db, &id).await?,
             };
             let mut chat = chat.unwrap_or(serde_json::Value::Null);
-            if args.get("lazyImages").and_then(|v| v.as_bool()) == Some(true) {
-                crate::server_store::lazy_images(&mut chat);
+            if !lazy_images(args) {
+                crate::server_store::hydrate_chat(db, &mut chat).await?;
             }
             st.redo_history.decorate(&mut chat);
             Ok(chat)
@@ -831,10 +854,10 @@ async fn dispatch(
                 .map(serde_json::Value::String)
                 .ok_or_else(|| "image not found".to_string())
         }
-        "session_compact" => session_tools::compact(st, args).await,
-        "session_clear_context" => session_tools::clear_context(st, args).await,
-        "session_undo" => session_tools::change_turn(st, args, false).await,
-        "session_redo" => session_tools::change_turn(st, args, true).await,
+        "session_compact" => with_images(st, args, session_tools::compact(st, args).await?).await,
+        "session_clear_context" => with_images(st, args, session_tools::clear_context(st, args).await?).await,
+        "session_undo" => with_images(st, args, session_tools::change_turn(st, args, false).await?).await,
+        "session_redo" => with_images(st, args, session_tools::change_turn(st, args, true).await?).await,
         "schedule_list" => turns::schedule_list(st).await,
         "telegram_list" | "telegram_status" | "telegram_save" | "telegram_set" | "telegram_unpair" | "telegram_remove" => {
             telegram::action(st, cmd, args).await
@@ -890,7 +913,7 @@ async fn dispatch(
         "cli_session" => turns::cli_session(st, &s("action")?, args).await,
         // session + message actions (server/actions.rs)
         "session_create" | "session_update" | "session_delete" | "session_fork" | "message_edit" | "message_delete" => {
-            actions::dispatch(st, cmd, args).await
+            with_images(st, args, actions::dispatch(st, cmd, args).await?).await
         }
         "schedule_put" => {
             if let Some(off) = args.get("tzOffsetMin").and_then(|v| v.as_i64()) {

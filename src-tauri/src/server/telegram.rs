@@ -566,7 +566,7 @@ async fn resolve_session_id(st: &BridgeState, args: &Value) -> Result<String, St
 
 async fn session_title(st: &BridgeState, sid: &str) -> String {
     let Some(db) = st.db.as_ref() else { return "This session".into() };
-    crate::server_store::load_chat(db, sid)
+    crate::server_store::load_chat_light(db, sid)
         .await
         .ok()
         .flatten()
@@ -927,7 +927,7 @@ async fn handle_update(st: &Arc<BridgeState>, sid: &str, u: &Value) -> Result<()
     let Some(db) = st.db.as_ref() else {
         return Err("no server db".into());
     };
-    let Some(ch) = crate::server_store::load_chat(db, sid).await? else {
+    let Some(ch) = crate::server_store::load_chat_light(db, sid).await? else {
         send_text(&token, chat, "⚠️ The session bound to this bot no longer exists in Vicuna.", None).await;
         return Ok(());
     };

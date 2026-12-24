@@ -121,12 +121,14 @@ async fn commit(st: &BridgeState, chat: &mut Value) -> Result<Value, String> {
     if !out.conflicts.is_empty() {
         return Err("the session is busy (the server is recording a turn); try again when it settles".into());
     }
-    crate::server_store::load_chat(db, &id).await?.ok_or_else(|| "session vanished".into())
+    crate::server_store::load_chat_light(db, &id).await?.ok_or_else(|| "session vanished".into())
 }
 
+/// Pictures come as references; the API layer restores the bytes for clients
+/// that did not ask for `lazyImages`.
 pub(super) async fn load(st: &BridgeState, id: &str) -> Result<Value, String> {
     let db = st.db.as_ref().ok_or("this bridge stores no sessions (run `vicuna serve`)")?;
-    crate::server_store::load_chat(db, id).await?.ok_or_else(|| format!("no session {id}"))
+    crate::server_store::load_chat_light(db, id).await?.ok_or_else(|| format!("no session {id}"))
 }
 
 /// Message edits/deletes are refused while the session's turn runs (the
@@ -188,7 +190,7 @@ pub async fn dispatch(st: &Arc<BridgeState>, cmd: &str, args: &Value) -> Result<
             };
             let db = st.db.as_ref().ok_or("this bridge stores no sessions")?;
             let _write = st.chat_lock.lock().await;
-            if crate::server_store::load_chat(db, &id).await?.is_some() {
+            if crate::server_store::load_chat_light(db, &id).await?.is_some() {
                 return Err("A session with that id already exists.".into());
             }
             let now = now_ms();
@@ -342,7 +344,7 @@ pub async fn dispatch(st: &Arc<BridgeState>, cmd: &str, args: &Value) -> Result<
             let fork = fork_row(&src, &id, at, &fork_id, msgs[..=at].to_vec());
             let _w = st.chat_lock.lock().await;
             crate::server_store::create_chat(db, &fork).await?;
-            crate::server_store::load_chat(db, &fork_id).await?.ok_or_else(|| "fork vanished".into())
+            crate::server_store::load_chat_light(db, &fork_id).await?.ok_or_else(|| "fork vanished".into())
         }
         "message_edit" => {
             let id = arg_str(args, "id")?;

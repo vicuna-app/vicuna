@@ -479,7 +479,7 @@ async fn handle_host_rpc(st: &Arc<BridgeState>, method: &str, params: &Value) ->
             let Some(db) = st.db.as_ref() else {
                 return Err("no server db".into());
             };
-            let Some(ch) = crate::server_store::load_chat(db, &id).await? else {
+            let Some(ch) = crate::server_store::load_chat_light(db, &id).await? else {
                 return Ok(json!({ "exists": false }));
             };
             let title = ch
