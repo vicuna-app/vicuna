@@ -13,9 +13,9 @@
   import { languages } from "@codemirror/language-data";
   import { tags as t } from "@lezer/highlight";
   import { vim, Vim } from "@replit/codemirror-vim";
-  import { readWorkFile, readWorkImage, writeWorkFile } from "./work";
+  import { readWorkFile, readWorkImage, workMediaUrl, writeWorkFile } from "./work";
   import { renderMarkdown } from "./markdown";
-  import { escapeAction, fileBase, isDirty, isImagePath, isMarkdownPath, readOnlyReason, readVimPref, saveAction, writeVimPref, readFontPref, writeFontPref, clampEditorFont, EDITOR_FONT_MIN, EDITOR_FONT_MAX, EDITOR_FONT_DEFAULT } from "./editorModel";
+  import { escapeAction, fileBase, isDirty, isImagePath, isMarkdownPath, mediaKind, formatDuration, readOnlyReason, readVimPref, saveAction, writeVimPref, readFontPref, writeFontPref, clampEditorFont, EDITOR_FONT_MIN, EDITOR_FONT_MAX, EDITOR_FONT_DEFAULT } from "./editorModel";
 
   // Vim ex commands are global to the library; route them to whichever editor
   // instance issued them (cm.cm6 is that instance's EditorView).
@@ -138,6 +138,40 @@
   let imgUrl = $state<string | null>(null);
   let imgSize = $state(0);
   let imgDims = $state<{ w: number; h: number } | null>(null);
+  // Video/audio streams from the server in a native player (media.rs).
+  const media = $derived(mediaKind(path));
+  const isViewer = $derived(isImg || media !== null);
+  let mediaUrl = $state<string | null>(null);
+  let mediaSize = $state(0);
+  let mediaInfo = $state<{ w: number; h: number; duration: number } | null>(null);
+
+  function onMediaError(e: Event) {
+    const code = (e.currentTarget as HTMLMediaElement).error?.code;
+    const ext = fileBase(path).split(".").pop()?.toUpperCase() ?? "";
+    mediaUrl = null;
+    loadError = code === MediaError.MEDIA_ERR_NETWORK
+      ? "The connection dropped while playing this file."
+      : `Couldn't play this ${ext} file. The format may not be supported here, or the server can't be reached.`;
+    shell?.focus();
+  }
+
+  /** Stop buffering as soon as the player goes away (a detached media element
+   *  can keep downloading until it's garbage collected). */
+  function player(el: HTMLMediaElement) {
+    el.focus();
+    return {
+      destroy() {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      }
+    };
+  }
+
+  function formatSize(n: number): string {
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+    return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
   let roReason = $state<string | null>(null);
   let saved = ""; // disk text as of last load/save (dirty baseline)
   let dirty = $state(false);
@@ -239,6 +273,20 @@
       // No CodeMirror to take focus (the text path focuses its view), and
       // onKey lives on the shell — without this Esc never reaches it.
       shell?.focus();
+      return;
+    }
+    if (media) {
+      mediaInfo = null;
+      try {
+        const m = await workMediaUrl(root, path);
+        mediaUrl = m.url;
+        mediaSize = m.size;
+      } catch (e) {
+        loadError = `Couldn't open: ${errText(e)}`;
+        shell?.focus();
+      } finally {
+        loading = false;
+      }
       return;
     }
     try {
@@ -367,7 +415,7 @@
       return;
     }
     if (e.key === "Escape") {
-      const act = escapeAction(vimOn, conflict, confirmClose);
+      const act = escapeAction(vimOn && !isViewer, conflict, confirmClose);
       if (act === "none") return; // Vim owns Esc (leave insert/visual mode)
       e.preventDefault();
       if (act === "dismiss-conflict") conflict = false;
@@ -395,7 +443,7 @@
       </div>
       {#if roReason}<span class="ed-badge">Read-only</span>{/if}
       {#if savedFlash}<span class="ed-saved" data-testid="editor-saved">Saved</span>{/if}
-      {#if !loadError && !isImg}
+      {#if !loadError && !isViewer}
         <button
           class="ed-toggle"
           class:on={vimOn}
@@ -415,7 +463,7 @@
           >{previewOn ? "Edit" : "Preview"}</button>
         {/if}
       {/if}
-      {#if !isImg}
+      {#if !isViewer}
         <div class="ed-font" role="group" aria-label="Font size">
           <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} aria-label="Smaller text" onclick={() => setFont(fontSize - 1)}>−</button>
           <button class="ed-fval" data-testid="editor-font-size" title="Reset text size" onclick={() => setFont(EDITOR_FONT_DEFAULT)}>{fontSize}px</button>
@@ -432,7 +480,7 @@
       {#if onopenexternal}
         <button class="ed-btn ghost" data-testid="editor-open-external" onclick={() => onopenexternal?.(path)}>Open in default app</button>
       {/if}
-      {#if !roReason && !loadError && !isImg}
+      {#if !roReason && !loadError && !isViewer}
         <button class="ed-btn" data-testid="editor-save" disabled={!dirty || saving} onclick={() => save()}>
           {saving ? "Saving…" : "Save"}
         </button>
@@ -463,6 +511,7 @@
       {#if loadError}
         <div class="ed-msg" data-testid="editor-load-error">
           <p>{loadError}</p>
+          {#if media}<button class="ed-btn ghost" data-testid="editor-media-retry" onclick={() => void load()}>Try again</button>{/if}
           {#if onopenexternal}<button class="ed-btn" onclick={() => onopenexternal?.(path)}>Open in default app</button>{/if}
         </div>
       {/if}
@@ -471,7 +520,19 @@
           <img src={imgUrl} alt={fileBase(path)} onload={(e) => { const i = e.currentTarget as HTMLImageElement; imgDims = { w: i.naturalWidth, h: i.naturalHeight }; }} />
         </div>
       {/if}
-      <div class="ed-cm" bind:this={host} class:hidden={loading || !!loadError || previewOn || isImg}></div>
+      {#if media && mediaUrl && !loadError}
+        <div class="ed-media" data-testid="editor-media">
+          {#if media === "video"}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video use:player src={mediaUrl} controls playsinline preload="metadata" onerror={onMediaError}
+              onloadedmetadata={(e) => { const v = e.currentTarget as HTMLVideoElement; mediaInfo = { w: v.videoWidth, h: v.videoHeight, duration: v.duration }; }}></video>
+          {:else}
+            <audio use:player src={mediaUrl} controls preload="metadata" onerror={onMediaError}
+              onloadedmetadata={(e) => { mediaInfo = { w: 0, h: 0, duration: (e.currentTarget as HTMLAudioElement).duration }; }}></audio>
+          {/if}
+        </div>
+      {/if}
+      <div class="ed-cm" bind:this={host} class:hidden={loading || !!loadError || previewOn || isViewer}></div>
       {#if previewOn && !loading && !loadError}
         <!-- renderMarkdown sanitizes with DOMPurify. The click is delegated to the
              copy <button>s inside, which are keyboard-accessible themselves. -->
@@ -482,7 +543,14 @@
     {#if isImg && !loading && !loadError}
       <div class="ed-foot">
         {#if imgDims}<span>{imgDims.w} × {imgDims.h}</span>{/if}
-        <span>{imgSize >= 1048576 ? `${(imgSize / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(imgSize / 1024))} KB`}</span>
+        <span>{formatSize(imgSize)}</span>
+      </div>
+    {:else if media && !loading && !loadError}
+      <div class="ed-foot" data-testid="editor-media-info">
+        {#if mediaInfo && mediaInfo.w > 0}<span>{mediaInfo.w} × {mediaInfo.h}</span>{/if}
+        {#if mediaInfo && formatDuration(mediaInfo.duration)}<span>{formatDuration(mediaInfo.duration)}</span>{/if}
+        <span>{formatSize(mediaSize)}</span>
+        {#if media === "video" && mediaInfo && mediaInfo.w === 0}<span>Sound only: this video's picture format isn't supported here.</span>{/if}
       </div>
     {:else if !loading && !loadError}
       <div class="ed-foot">
@@ -597,6 +665,10 @@
   .ed-msg p { margin: 0; }
   .ed-img { position: absolute; inset: 0; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; background: repeating-conic-gradient(var(--hover) 0% 25%, transparent 0% 50%) 50% / 20px 20px; }
   .ed-img img { max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto; }
+  .ed-media { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  .ed-media video { width: 100%; height: 100%; object-fit: contain; outline: none; }
+  .ed-media:has(audio) { background: transparent; padding: 16px; }
+  .ed-media audio { width: min(560px, 100%); }
   .ed-foot { display: flex; gap: 16px; padding: 5px 16px; font-size: 11.5px; color: var(--muted); border-top: 1px solid var(--border); }
   .ed-hint { margin-left: auto; }
   .ed-confirm-wrap { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, 0.25); }

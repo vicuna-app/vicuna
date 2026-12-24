@@ -6,8 +6,10 @@ import {
   VIM_PREF_KEY,
   escapeAction,
   fileBase,
+  formatDuration,
   isDirty,
   isMarkdownPath,
+  mediaKind,
   readOnlyReason,
   readVimPref,
   saveAction,
@@ -88,4 +90,16 @@ test("font size pref clamps and round-trips", async () => {
   mem.set("vicuna-editor-font-size", "junk");
   assert.equal(m.readFontPref(store), m.EDITOR_FONT_DEFAULT);
   assert.equal(m.clampEditorFont(2), m.EDITOR_FONT_MIN);
+});
+
+test("mediaKind covers common video and audio, never TypeScript", () => {
+  for (const f of ["a.mp4", "x/B.MOV", "c.mkv", "d.webm", "e.m4v", "f.avi", "g.mpeg", "h.mpg", "i.ogv"]) assert.equal(mediaKind(f), "video", f);
+  for (const f of ["a.mp3", "b.wav", "c.flac", "d.opus", "e.m4a", "f.ogg"]) assert.equal(mediaKind(f), "audio", f);
+  for (const f of ["a.ts", "mp4", "a.mp4.txt", "b.png"]) assert.equal(mediaKind(f), null, f);
+});
+
+test("formatDuration", () => {
+  assert.equal(formatDuration(7.4), "0:07");
+  assert.equal(formatDuration(3725), "1:02:05");
+  assert.equal(formatDuration(Infinity), "");
 });
