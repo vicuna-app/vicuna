@@ -137,6 +137,11 @@ pub struct TurnState {
     /// others fall back to stop + a fresh turn
     pub soft_interrupt: AtomicBool,
     pub queue: Mutex<Vec<(String, ChatMessage)>>,
+    /// queued ids the user wants delivered after the current step (see
+    /// `steer.rs`), not yet picked up by the engine loop
+    pub steer: Mutex<Vec<String>>,
+    /// still-queued ids the engine already holds and can't give back
+    pub handed_over: Mutex<Vec<String>>,
     pub ask_pending: Mutex<HashMap<String, oneshot::Sender<String>>>,
     pub ask_seq: AtomicU64,
     /// the session is the user's lead: vicuna-mcp `manage_sessions` works
@@ -224,6 +229,8 @@ impl TurnState {
             interrupt: AtomicBool::new(false),
             soft_interrupt: AtomicBool::new(false),
             queue: Mutex::new(Vec::new()),
+            steer: Mutex::new(Vec::new()),
+            handed_over: Mutex::new(Vec::new()),
             ask_pending: Mutex::new(HashMap::new()),
             ask_seq: AtomicU64::new(1),
             lead: AtomicBool::new(false),
@@ -302,7 +309,12 @@ pub fn agent_queue_msg(turn: &Arc<TurnState>, id: String, message: ChatMessage) 
         .map_err(|_| "agent state poisoned".to_string())
 }
 
+/// Refused once the engine holds the message for good (see `steer.rs`): it
+/// will read it, so the window must keep showing it.
 pub fn agent_remove_msg(turn: &Arc<TurnState>, id: &str) -> Result<(), String> {
+    if crate::steer::is_handed_over(turn, id) {
+        return Err("the agent already has this message".to_string());
+    }
     turn.queue
         .lock()
         .map(|mut q| q.retain(|(qid, _)| qid != id))

@@ -624,6 +624,12 @@ pub fn notify_unqueued(st: &BridgeState, turn_id: &str, ids: Vec<String>) {
     }
 }
 
+/// A queued message now goes in after the current step: following windows
+/// label its chip, and a reattaching one sees it in `pendingQueue`.
+pub fn notify_after_step(st: &BridgeState, turn_id: &str, id: &str) {
+    broadcast_rec_event(st, turn_id, &json!({ "type": "queuedafterstep", "ids": [id] }));
+}
+
 /// Apply a synthetic event to the turn's recorder and push it on its channel
 /// (under the recorder lock, like the event sink, so a reattach snapshot
 /// never sees it twice or misses it).
@@ -661,32 +667,22 @@ pub async fn deliver(st: &Arc<BridgeState>, chat_id: &str, msg: Value) -> Result
     start_server_turn(st, chat_id, vec![msg], None).await.map(|_| ())
 }
 
-/// Deliver a message from a messaging bridge (Telegram, bridge plugins):
-/// with the "send follow-ups now" setting on (default) a running turn is
-/// interrupted so it goes right away; off, it just queues. Returns
-/// `queued` = it is waiting for the running turn to finish.
+/// Deliver a message from a messaging bridge (Telegram, bridge plugins) the
+/// way a window does: into a running turn once its current command ends
+/// (default), or, with that setting off, when the agent has finished. Returns
+/// `queued` = a turn is running and the message waits for it.
 pub async fn deliver_follow_up(st: &Arc<BridgeState>, chat_id: &str, msg: Value) -> Result<bool, String> {
-    let running = live_turn(st, chat_id).is_some();
-    deliver(st, chat_id, msg).await?;
-    if !running || !crate::work_engine::send_now_default() {
-        return Ok(running);
+    let Some((tid, turn)) = live_turn(st, chat_id) else {
+        deliver(st, chat_id, msg).await?;
+        return Ok(false);
+    };
+    let (id, m) = (uuid(), chat_message(&msg).ok_or("bad message")?);
+    turn.remote_client.store(true, Ordering::Relaxed);
+    queue_into(st, &tid, &turn, id.clone(), m, None)?;
+    if crate::work_engine::send_now_default() && crate::steer::request(&turn, &id) {
+        notify_after_step(st, &tid, &id);
     }
-    if let Some((_, turn)) = live_turn(st, chat_id) {
-        if crate::work_agent::agent_send_now(&turn, None) {
-            return Ok(false);
-        }
-    } else {
-        return Ok(false); // the turn ended meanwhile and took the message
-    }
-    // engine without a round interrupt: stop + restart can take a while, so
-    // don't hold up the caller (a bridge's update loop / RPC)
-    let (st, id) = (st.clone(), chat_id.to_string());
-    tokio::spawn(async move {
-        if let Err(e) = send_now(&st, &id).await {
-            eprintln!("vicuna: send-now for {id}: {e}");
-        }
-    });
-    Ok(false)
+    Ok(true)
 }
 
 /// Interrupt a session's running turn so its queued messages go now: the

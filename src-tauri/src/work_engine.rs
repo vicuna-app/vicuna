@@ -298,8 +298,8 @@ pub fn write_ask_to(path: &Path, ask: bool) -> Result<(), String> {
     update_prefs(path, "approval", json!(if ask { "ask" } else { "auto" }))
 }
 
-/// Follow-ups sent while a Work turn runs: true (default) = interrupt the
-/// running step and send now; false = queue until the agent finishes.
+/// Follow-ups sent while a Work turn runs: true (default) = the agent reads
+/// them once its running command ends (steer.rs); false = queue until it finishes.
 /// Shared by windows, Telegram and bridge plugins.
 pub fn read_send_now_from(path: &Path) -> bool {
     std::fs::read_to_string(path)

@@ -453,6 +453,18 @@ async fn dispatch(
             let first = arg_opt_str(args, "msgId");
             Ok(serde_json::json!({ "soft": crate::work_agent::agent_send_now(&turn, first.as_deref()) }))
         }
+        // deliver one queued message after the current step: the running tool
+        // call finishes, then the agent reads it (steer.rs)
+        "work_agent_send_after_step" => {
+            let tid = arg_str(args, "turnId")?;
+            let turn = st.agent.get_turn(&tid).ok_or("unknown turn")?;
+            let id = s("msgId")?;
+            let accepted = crate::steer::request(&turn, &id);
+            if accepted {
+                turns::notify_after_step(&st, &tid, &id);
+            }
+            Ok(serde_json::json!({ "accepted": accepted }))
+        }
         "work_set_model" => {
             crate::work_engine::set_model(
                 arg_opt_str(args, "engine").as_deref(),
@@ -1841,6 +1853,7 @@ pub const API_ACTIONS: &[&str] = &[
     "work_set_approval",
     "work_set_send_now",
     "work_agent_send_now",
+    "work_agent_send_after_step",
     "work_set_model",
     "work_shell_exec",
     "work_shell_input",

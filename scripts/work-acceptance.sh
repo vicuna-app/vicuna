@@ -11,6 +11,7 @@
 #   scripts/work-acceptance.sh approve <model> [engine]  # 'ask' mode: a shell command waits for Allow, then runs
 #   scripts/work-acceptance.sh combo <model> [engine]    # ONE turn: MCP tool with real args + 'ask' approval of a shell command
 #   scripts/work-acceptance.sh stopq <model> [engine]    # a message queued mid-turn runs next; Stop interrupts a long reply
+#   scripts/work-acceptance.sh steer <model> [engine]    # a message sent mid-turn waits for the running command, then goes in; late, interrupt, Stop
 #   scripts/work-acceptance.sh ask <model> [engine]      # agent question (vicuna-mcp ask_user): card, answer continues, Stop cancels
 #                                                        #   ASK_ANSWER_DELAY=<s> answers late (must not time out)
 #   scripts/work-acceptance.sh always <model> [engine]   # 'ask' mode: "Always allow" on the first shell command approves the second
@@ -789,6 +790,13 @@ assert models["ok"] and models["data"]["models"], models
 print(f"PASS model menu lists {len(models['data']['models'])} Codex models from model/list:", [m["id"] for m in models["data"]["models"]][:5])
 PY
     ;;
+  steer)
+    [ -n "$model" ] || { echo "usage: $0 steer <model> [engine]"; exit 2; }
+    start_bridge
+    # STEER_CASES="mid long par late sendnow now stop" picks cases
+    python3 -u "$root/scripts/steer-check.py" "$base" "$engine" "$model" "$work/ws" ${STEER_CASES:-}
+    ;;
+
   stopq)
     [ -n "$model" ] || { echo "usage: $0 stopq <model> [engine]"; exit 2; }
     # Queue + Stop (billed: 2 turns; free with VICUNA_CODEX_FAKE=1).

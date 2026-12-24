@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { followUpSendsNow, parseSendNow, runningPlaceholder, queuedHint, queuedFromLabel, mergeQueued } from "../src/lib/followUp.ts";
+import { followUpSendsNow, parseSendNow, runningPlaceholder, queuedHint, queuedFromLabel, mergeQueued, markAfterStep } from "../src/lib/followUp.ts";
 
-test("follow-ups send now by default, including older servers that omit the field", () => {
+test("follow-ups go in mid-turn by default, including older servers that omit the field", () => {
   assert.equal(followUpSendsNow(null), true);
   assert.equal(followUpSendsNow({}), true);
   assert.equal(followUpSendsNow({ sendNow: true }), true);
@@ -20,11 +20,11 @@ test("/send_now is recognised with or without a message", () => {
 });
 
 test("running hints match the active mode", () => {
-  assert.match(runningPlaceholder(true), /interrupts/);
+  assert.match(runningPlaceholder(true), /once the current command finishes/);
   assert.match(runningPlaceholder(false), /joins when the agent finishes/);
   assert.match(runningPlaceholder(false), /\/send_now/);
-  assert.match(queuedHint(false), /↑ sends now/);
-  assert.match(queuedHint(true), /sending now/);
+  assert.match(queuedHint(false), /↑ interrupts now/);
+  assert.match(queuedHint(true), /interrupting/);
 });
 
 test("a message queued by another session is labelled with the sender; the user's own is not", () => {
@@ -49,4 +49,20 @@ test("server queued events merge once per id and keep the sender", () => {
   // malformed rows are ignored
   assert.deepEqual(mergeQueued([], "w", { id: "", message: msg }), []);
   assert.deepEqual(mergeQueued([], "w", { id: "q4", message: null }), []);
+});
+
+test("waiting for the current command: hint, labels and merging", () => {
+  assert.match(queuedHint(false, true), /^waiting for the current command to finish/);
+  assert.match(queuedHint(true, true), /^interrupting/, "an interrupt wins");
+  const msg = { role: "user", content: "x" };
+  // a reattaching window learns it from the snapshot
+  let list = mergeQueued([], "w", { id: "a", message: msg, afterStep: true });
+  assert.equal(list[0].afterStep, true);
+  list = mergeQueued(list, "w", { id: "b", message: msg });
+  assert.equal(list[1].afterStep, undefined);
+  list = markAfterStep(list, ["b", "missing"]);
+  assert.deepEqual(list.map((q) => q.afterStep), [true, true]);
+  // an older server: back to plainly queued, still there
+  list = markAfterStep(list, ["a"], false);
+  assert.deepEqual(list.map((q) => [q.id, q.afterStep]), [["a", false], ["b", true]]);
 });

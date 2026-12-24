@@ -40,6 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::acp::{self, AcpState, McpSnapshot};
 use crate::opencode::OpencodeModel;
 use crate::work_agent::{emit_ev, TurnState, WorkAgentEvent};
+use crate::steer::{self, RoundClock};
 use crate::work_engine::Engine;
 use crate::ChatMessage;
 
@@ -871,6 +872,31 @@ fn turn_start_params(thread: &str, model: Option<&str>, input: Vec<Value>) -> Va
     p
 }
 
+struct Steer {
+    id: String,
+    msg: ChatMessage,
+    rx: oneshot::Receiver<Result<Value, String>>,
+    recorded: bool,
+}
+
+/// Our id on a user message Codex took into the conversation.
+fn steered_id(params: &Value) -> Option<&str> {
+    let item = params.get("item")?;
+    (item.get("type")?.as_str()? == "userMessage").then(|| item.get("clientId")?.as_str()).flatten()
+}
+
+/// Show the recorded ones in the thread, but never inside an open tool card.
+/// Returns whether there were any.
+fn deliver_recorded(steers: &mut Vec<Steer>, between_tools: bool, turn: &TurnState, on_event: &Channel<WorkAgentEvent>, clock: &mut RoundClock) -> bool {
+    if !between_tools || !steers.iter().any(|s| s.recorded) {
+        return false;
+    }
+    let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(steers).into_iter().partition(|s| s.recorded);
+    *steers = rest;
+    steer::deliver(turn, on_event, &turn.stop, ready.into_iter().map(|s| (s.id, s.msg)).collect(), clock);
+    true
+}
+
 /// turn/start, stream until turn/completed; queued messages run as further
 /// turns on the same thread.
 async fn run_turns(
@@ -891,7 +917,11 @@ async fn run_turns(
     let mut output_chars = 0usize;
     let mut out_tokens: Option<f64> = None;
     let mut last_goal: Option<(String, String)> = None;
-    let mut started = Instant::now();
+    let mut clock = RoundClock::new();
+    // messages handed over with turn/steer; `recorded` = Codex put it into
+    // the conversation (its userMessage item carries our id). Codex can't
+    // give one back.
+    let mut steers: Vec<Steer> = Vec::new();
     let mut interrupted_at: Option<Instant> = None;
     // the interrupt came from Send now: the thread carries on with the queue
     let mut soft = false;
@@ -960,12 +990,25 @@ async fn run_turns(
                             emit_ev(on_event, stop, WorkAgentEvent::DisplayNote { text });
                         }
                     }
+                    "item/completed" | "item/started" if steered_id(&params).is_some() => {
+                        let id = steered_id(&params).unwrap_or_default();
+                        if let Some(s) = steers.iter_mut().find(|s| s.id == id) {
+                            s.recorded = true;
+                        }
+                        deliver_recorded(&mut steers, tools.is_empty(), turn, on_event, &mut clock);
+                    }
                     "turn/completed" => {
+                        // in the conversation but not answered yet
+                        let unanswered = deliver_recorded(&mut steers, true, turn, on_event, &mut clock);
+                        // never got in: back to being plainly queued
+                        for s in steers.drain(..) {
+                            steer::set_handed_over(turn, &s.id, false);
+                        }
                         let t = params.get("turn").unwrap_or(&Value::Null);
-                        let gen_ms = t.get("durationMs").and_then(Value::as_u64).unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                        let gen_ms = t.get("durationMs").and_then(Value::as_u64).unwrap_or_else(|| clock.elapsed_ms());
                         let secs = (gen_ms as f64 / 1000.0).max(0.001);
                         let gen_tps = out_tokens.map(|n| n / secs).or_else(|| (output_chars > 0).then(|| (output_chars as f64 / 4.0) / secs));
-                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms, gen_tps, gen_cost: None });
+                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms: clock.rest(gen_ms), gen_tps, gen_cost: None });
                         let status = t.get("status").and_then(Value::as_str).unwrap_or("completed");
                         if status == "failed" && !stop.load(Ordering::Relaxed) {
                             let detail = t.pointer("/error/message").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -979,18 +1022,22 @@ async fn run_turns(
                         interrupted_at = None;
                         soft = false;
                         let queued = acp::take_queue(turn);
-                        if queued.is_empty() {
-                            return Ok(());
-                        }
-                        let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
-                        let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
-                        emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
-                        let (text, imgs) = acp::messages_text(turn, &drained);
+                        let (text, imgs) = if queued.is_empty() {
+                            if !(unanswered && status == "interrupted") {
+                                return Ok(());
+                            }
+                            (steer::CONTINUE_PROMPT.to_string(), None)
+                        } else {
+                            let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
+                            let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
+                            emit_ev(on_event, stop, WorkAgentEvent::QueueDrained { ids, messages: drained.clone() });
+                            acp::messages_text(turn, &drained)
+                        };
                         turn_id = None;
                         tools.clear();
                         output_chars = 0;
                         out_tokens = None;
-                        started = Instant::now();
+                        clock = RoundClock::new();
                         start_rx = Some(server.send_request("turn/start", turn_start_params(thread, model, user_input(&text, &imgs))));
                         emit_ev(on_event, stop, WorkAgentEvent::RoundStart { mode: "continue".into() });
                     }
@@ -998,10 +1045,32 @@ async fn run_turns(
                         for ev in translate(&method, &params, &mut tools, &mut output_chars) {
                             emit_ev(on_event, stop, ev);
                         }
+                        deliver_recorded(&mut steers, tools.is_empty(), turn, on_event, &mut clock);
                     }
                 }
             }
             _ = stop_tick.tick() => {
+                steers.retain_mut(|s| match s.rx.try_recv() {
+                    // refused ("no active turn to steer"): stays queued
+                    Ok(Err(_)) if !s.recorded => {
+                        steer::set_handed_over(turn, &s.id, false);
+                        false
+                    }
+                    _ => true,
+                });
+                if let Some(t) = turn_id.as_ref().filter(|_| interrupted_at.is_none() && !crate::work_agent::round_should_end(turn)) {
+                    for (id, msg) in steer::take_requests(turn) {
+                        if steers.iter().any(|s| s.id == id) {
+                            continue;
+                        }
+                        let (text, imgs) = acp::messages_text(turn, std::slice::from_ref(&msg));
+                        steer::set_handed_over(turn, &id, true);
+                        let rx = server.send_request("turn/steer", json!({
+                            "threadId": thread, "expectedTurnId": t, "clientUserMessageId": id, "input": user_input(&text, &imgs)
+                        }));
+                        steers.push(Steer { id, msg, rx, recorded: false });
+                    }
+                }
                 if !stop.load(Ordering::Relaxed) && turn.interrupt.load(Ordering::Relaxed) && interrupted_at.is_none() {
                     if let Some(t) = &turn_id {
                         interrupted_at = Some(Instant::now());
@@ -1033,6 +1102,27 @@ async fn run_turns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steered_message_shows_only_once_recorded_and_between_tools() {
+        use crate::steer::tests::{drained, msg, queued, recording, turn};
+        // captured from codex 0.166: our id comes back on the user message
+        let rec = json!({"item":{"type":"userMessage","id":"01a2","clientId":"q","content":[]}});
+        assert_eq!(steered_id(&rec), Some("q"));
+        assert_eq!(steered_id(&json!({"item":{"type":"userMessage","clientId":null}})), None);
+        let t = turn(&["q", "later"]);
+        let (ch, ev) = recording();
+        let (_tx, rx) = oneshot::channel();
+        let mut steers = vec![Steer { id: "q".into(), msg: msg("q"), rx, recorded: false }];
+        let mut clock = RoundClock::new();
+        assert!(!deliver_recorded(&mut steers, true, &t, &ch, &mut clock), "sent is not yet delivered");
+        steers[0].recorded = true;
+        assert!(!deliver_recorded(&mut steers, false, &t, &ch, &mut clock), "not inside an open tool card");
+        assert!(deliver_recorded(&mut steers, true, &t, &ch, &mut clock));
+        assert_eq!(drained(&ev), ["q"]);
+        assert_eq!(queued(&t), ["later"]);
+        assert!(steers.is_empty());
+    }
 
     #[test]
     fn models_come_from_model_list() {

@@ -32,6 +32,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 
 use super::opencode::{find_opencode, INSTALL_URL};
+use super::steer::{self, RoundClock};
 use super::work_engine::Engine;
 use super::work_agent::{emit_ev, TurnState, WorkAgentEvent};
 use super::ChatMessage;
@@ -242,7 +243,7 @@ async fn start_initialized(
     bin: &Path,
 ) -> Result<(Arc<AcpClient>, Child), String> {
     let (client, child) = spawn_acp(cmd, label, bin)?;
-    client
+    let info = client
         .call(
             "initialize",
             json!({
@@ -257,6 +258,7 @@ async fn start_initialized(
         )
         .await
         .map_err(|e| format!("{label} initialize failed: {e}"))?;
+    client.steering.store(info.pointer("/_meta/steering/supported").and_then(Value::as_bool) == Some(true), Ordering::Relaxed);
     Ok((client, child))
 }
 
@@ -755,6 +757,8 @@ struct AcpClient {
     /// agent offers no allow_always option of its own (agy): later requests
     /// for that tool in that session are approved without a card.
     always: Arc<Mutex<HashSet<String>>>,
+    /// the agent takes messages mid-prompt (`_session/steering`, opencode)
+    steering: AtomicBool,
 }
 
 /// Unregisters a session's update route when the turn ends.
@@ -1009,6 +1013,7 @@ fn spawn_acp(
         closed,
         label,
         always,
+        steering: AtomicBool::new(false),
     });
     Ok((client, child))
 }
@@ -1976,7 +1981,13 @@ async fn run_turn_inner(
                 mode: if first_round { "fresh" } else { "continue" }.to_string(),
             },
         );
-        let started = Instant::now();
+        let mut clock = RoundClock::new();
+        let mut steers = AcpSteers::default();
+        // agents without native steering: messages to send once no tool runs
+        let mut gate = steer::ToolGate::default();
+        let mut gate_ids: Vec<String> = Vec::new();
+        // the round was ended at such a boundary
+        let mut cut = false;
         let rx = client.request(
             "session/prompt",
             json!({ "sessionId": acp_session, "prompt": blocks }),
@@ -2001,7 +2012,20 @@ async fn run_turn_inner(
                             if let Some(req) = msg.get("vicuna_permission_request") {
                                 spawn_permission_ask(req, turn.clone(), client.clone(), on_event.clone());
                             } else {
+                                steers.before_update(&msg, running_tools(&tools), turn, on_event, &mut clock);
                                 handle_session_update(&msg, on_event, stop, &mut tools, &mut output_chars);
+                                if gate.all_ended(running_tools(&tools)) {
+                                    steers.passed_boundary();
+                                    gate_ids.retain(|id| steer::is_queued(turn, id));
+                                    if !gate_ids.is_empty() && !cancelled {
+                                        cut = true;
+                                        cancelled = true;
+                                        soft = true;
+                                        cancel_at = Some(Instant::now());
+                                        let _ = client.notify("session/cancel", json!({ "sessionId": acp_session }));
+                                    }
+                                }
+                                steers.deliver_ready(running_tools(&tools), turn, on_event, &mut clock);
                             }
                         }
                         // the guard holds a sender, so this is not normally
@@ -2015,6 +2039,19 @@ async fn run_turn_inner(
                     .and_then(|r| r)
                     .map_err(|e| if client.closed.load(Ordering::Relaxed) { client.dead_error() } else { e }),
                 _ = stop_tick.tick() => {
+                    if !cancelled && !crate::work_agent::round_should_end(turn) {
+                        for (id, msg) in steer::take_requests(turn) {
+                            if !client.steering.load(Ordering::Relaxed) {
+                                gate_ids.push(id);
+                                continue;
+                            }
+                            let (text, images) = messages_text(turn, std::slice::from_ref(&msg));
+                            if let Ok(rx) = client.request("_session/steering", json!({ "sessionId": acp_session, "prompt": prompt_blocks(&text, &images) })) {
+                                steers.push(turn, id, msg, rx);
+                            }
+                        }
+                    }
+                    steers.deliver_ready(running_tools(&tools), turn, on_event, &mut clock);
                     if crate::work_agent::round_should_end(turn) && !cancelled {
                         cancelled = true;
                         soft = !stop.load(Ordering::Relaxed);
@@ -2032,18 +2069,31 @@ async fn run_turn_inner(
         while let Ok(msg) = updates.try_recv() {
             handle_session_update(&msg, on_event, stop, &mut tools, &mut output_chars);
         }
+        // handed over but not answered in this round
+        let unanswered = steers.finish(turn, on_event, &mut clock).await || (cancelled && steers.awaiting_reply);
         if engine.base() == Engine::Agy && cancelled && tool_running_at_stop {
-            state.kill_tree(engine, workspace, mcp_scope).await;
-            emit_ev(on_event, stop, WorkAgentEvent::DisplayNote { text: "\n> Stopped: ended the running command.\n".to_string() });
+            let text = if soft {
+                // the next prompt goes to this same process: end only the
+                // command, never agy itself or its MCP servers
+                if let Some(pid) = agy_pid {
+                    let baseline = agy_baseline.clone();
+                    let _ = tokio::task::spawn_blocking(move || super::agy::kill_started(pid, &baseline)).await;
+                }
+                "\n> Interrupted the running command to read your message.\n"
+            } else {
+                state.kill_tree(engine, workspace, mcp_scope).await;
+                "\n> Stopped: ended the running command.\n"
+            };
+            emit_ev(on_event, stop, WorkAgentEvent::DisplayNote { text: text.to_string() });
         }
-        let gen_ms = started.elapsed().as_millis() as u64;
+        let gen_ms = clock.elapsed_ms();
         let secs = (gen_ms as f64 / 1000.0).max(0.001);
         let gen_tps = (output_chars > 0).then(|| (output_chars as f64 / 4.0) / secs);
         emit_ev(
             on_event,
             stop,
             WorkAgentEvent::RoundEnd {
-                gen_ms,
+                gen_ms: clock.rest(gen_ms),
                 gen_tps,
                 gen_cost: None,
             },
@@ -2090,9 +2140,9 @@ async fn run_turn_inner(
                 .filter(|t| t.started && !t.ended && t.kind == "execute")
                 .map(|t| t.name.clone())
                 .collect();
-            if !pending.is_empty() && agy_nudges < AGY_MAX_NUDGES {
+            if !cancelled && !pending.is_empty() && agy_nudges < AGY_MAX_NUDGES {
                 emit_ev(on_event, stop, WorkAgentEvent::Status { label: Some("Waiting for the running command…".to_string()) });
-                let waited = wait_background_commands(pid, &agy_baseline, turn, stop).await;
+                let waited = wait_background_commands(pid, &agy_baseline, turn, stop, &mut gate_ids).await;
                 emit_ev(on_event, stop, WorkAgentEvent::Status { label: None });
                 match waited {
                     BgWait::Stopped => {
@@ -2128,11 +2178,20 @@ async fn run_turn_inner(
             }
         }
 
-        // opencode has no mid-turn steering: messages queued while it worked
-        // run as the next prompt of this same turn.
-        let queued = take_queue(turn);
+        // messages queued while it worked run as the next prompt of this same
+        // turn; a round ended early for "after this step" takes only those
+        let queued = if cut && !turn.interrupt.load(Ordering::Relaxed) {
+            steer::take_only(turn, &gate_ids)
+        } else {
+            take_queue(turn)
+        };
         if queued.is_empty() {
-            break;
+            if !unanswered && !cut {
+                break;
+            }
+            blocks = prompt_blocks(steer::CONTINUE_PROMPT, &None);
+            first_round = false;
+            continue;
         }
         let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
         let drained: Vec<ChatMessage> = queued.into_iter().map(|(_, m)| m).collect();
@@ -2156,6 +2215,112 @@ async fn run_turn_inner(
     Ok(())
 }
 
+fn running_tools(tools: &HashMap<String, ToolState>) -> usize {
+    tools.values().filter(|t| t.started && !t.ended).count()
+}
+
+/// Messages handed to an agent that takes them mid-prompt. ACP has no event
+/// for "the model has read it", so it is shown at the next step boundary: the
+/// running tool calls end, or text of a new step (`messageId`) begins.
+#[derive(Default)]
+struct AcpSteers {
+    list: Vec<AcpSteer>,
+    /// the step the agent is writing, from its chunks' `messageId`
+    step: Option<String>,
+    /// shown in the thread, but no agent output has followed yet: a round
+    /// cut short now would leave the message without an answer
+    awaiting_reply: bool,
+}
+
+struct AcpSteer {
+    id: String,
+    msg: ChatMessage,
+    rx: Option<oneshot::Receiver<Result<Value, String>>>,
+    passed: bool,
+}
+
+impl AcpSteers {
+    fn push(&mut self, turn: &TurnState, id: String, msg: ChatMessage, rx: oneshot::Receiver<Result<Value, String>>) {
+        steer::set_handed_over(turn, &id, true);
+        self.list.push(AcpSteer { id, msg, rx: Some(rx), passed: false });
+    }
+
+    fn passed_boundary(&mut self) {
+        self.list.iter_mut().for_each(|s| s.passed = true);
+    }
+
+    fn before_update(&mut self, msg: &Value, running: usize, turn: &TurnState, on_event: &Channel<WorkAgentEvent>, clock: &mut RoundClock) {
+        let kind = msg.pointer("/params/update/sessionUpdate").and_then(Value::as_str);
+        if matches!(kind, Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")) && !crate::work_agent::round_should_end(turn) {
+            self.awaiting_reply = false;
+        }
+        let Some(step) = step_of(msg) else { return };
+        if self.step.as_deref().is_some_and(|s| s != step) {
+            self.passed_boundary();
+            self.deliver_ready(running, turn, on_event, clock);
+        }
+        self.step = Some(step.to_string());
+    }
+
+    /// The agent's answer: anything but `injected` leaves the message queued.
+    fn answered(turn: &TurnState, s: &mut AcpSteer, r: Result<Value, String>) -> bool {
+        s.rx = None;
+        let taken = r.is_ok_and(|v| v.get("outcome").and_then(Value::as_str) == Some("injected"));
+        if !taken {
+            steer::set_handed_over(turn, &s.id, false);
+        }
+        taken
+    }
+
+    fn deliver_ready(&mut self, running: usize, turn: &TurnState, on_event: &Channel<WorkAgentEvent>, clock: &mut RoundClock) {
+        self.list.retain_mut(|s| match s.rx.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(r)) => Self::answered(turn, s, r),
+            Some(Err(oneshot::error::TryRecvError::Closed)) => Self::answered(turn, s, Err(String::new())),
+            _ => true,
+        });
+        if running > 0 {
+            return;
+        }
+        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.list).into_iter().partition(|s| s.passed && s.rx.is_none());
+        self.list = rest;
+        self.awaiting_reply |= !ready.is_empty();
+        steer::deliver(turn, on_event, &turn.stop, ready.into_iter().map(|s| (s.id, s.msg)).collect(), clock);
+    }
+
+    /// The round is over. What the agent holds can't be taken back, so it is
+    /// shown as sent; true when it still has to be answered.
+    async fn finish(&mut self, turn: &TurnState, on_event: &Channel<WorkAgentEvent>, clock: &mut RoundClock) -> bool {
+        let mut taken = Vec::new();
+        let mut unanswered = false;
+        for mut s in std::mem::take(&mut self.list) {
+            let ok = match s.rx.take() {
+                None => true,
+                Some(rx) => {
+                    let r = tokio::time::timeout(Duration::from_secs(2), rx).await;
+                    Self::answered(turn, &mut s, r.ok().and_then(|r| r.ok()).unwrap_or_else(|| Err(String::new())))
+                }
+            };
+            if ok {
+                unanswered |= !s.passed;
+                self.awaiting_reply = true;
+                taken.push((s.id, s.msg));
+            }
+        }
+        steer::deliver(turn, on_event, &turn.stop, taken, clock);
+        unanswered
+    }
+}
+
+/// The model step a text/thinking chunk belongs to (opencode: `msg_x`, and
+/// `msg_x:reasoning:0` for its thinking).
+fn step_of(msg: &Value) -> Option<&str> {
+    let u = msg.pointer("/params/update")?;
+    if !matches!(u.get("sessionUpdate")?.as_str()?, "agent_message_chunk" | "agent_thought_chunk") {
+        return None;
+    }
+    u.get("messageId")?.as_str()?.split(':').next()
+}
+
 /// How many times one Work turn re-prompts agy after a backgrounded command.
 const AGY_MAX_NUDGES: usize = 20;
 
@@ -2176,12 +2341,15 @@ async fn wait_background_commands(
     baseline: &std::collections::HashSet<u32>,
     turn: &Arc<TurnState>,
     stop: &AtomicBool,
+    after_step: &mut Vec<String>,
 ) -> BgWait {
     loop {
         if stop.load(Ordering::Relaxed) {
             return BgWait::Stopped;
         }
-        if turn.queue.lock().map(|q| !q.is_empty()).unwrap_or(false) {
+        // messages meant for "once the command ends" don't cut the wait short
+        after_step.extend(steer::take_requests(turn).into_iter().map(|(id, _)| id));
+        if turn.interrupt.load(Ordering::Relaxed) || turn.queue.lock().is_ok_and(|q| q.iter().any(|(id, _)| !after_step.contains(id))) {
             return BgWait::Queued;
         }
         let now = tokio::task::spawn_blocking(move || super::agy::descendants(pid)).await.unwrap_or_default();
@@ -2200,6 +2368,8 @@ mod tests {
     fn agy_descendants_walk_the_whole_tree() {
         // 10 = agy; 11 its shell; 12 the command; 20 unrelated; 13 an MCP server
         let pairs = [(10, 1), (11, 10), (12, 11), (20, 1), (13, 10), (21, 20)];
+        // 2 was there before: neither it nor what it started is ended
+        assert_eq!(crate::agy::started_since(1, &[(2, 1), (3, 2), (4, 1), (5, 4), (9, 8)], &[2].into()), vec![4, 5]);
         let d = crate::agy::descendants_of(10, &pairs);
         assert_eq!(d, [11, 12, 13].into_iter().collect());
         assert!(crate::agy::descendants_of(99, &pairs).is_empty());
@@ -2614,4 +2784,83 @@ mod tests {
         assert_eq!(plan_note(&json!({ "entries": [] })), None);
     }
 
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::*;
+    use crate::steer::tests::{drained, msg, queued, recording, turn};
+
+    fn chunk(step: &str) -> Value {
+        json!({ "params": { "update": { "sessionUpdate": "agent_message_chunk", "messageId": step, "content": { "type": "text", "text": "x" } } } })
+    }
+
+    #[test]
+    fn injected_message_shows_after_the_running_tool() {
+        let t = turn(&["q", "plain"]);
+        let (ch, ev) = recording();
+        let mut clock = RoundClock::new();
+        let mut s = AcpSteers::default();
+        let (tx, rx) = oneshot::channel();
+        s.push(&t, "q".into(), msg("q"), rx);
+        assert!(crate::work_agent::agent_remove_msg(&t, "q").is_err(), "opencode can't give it back");
+        tx.send(Ok(json!({ "outcome": "injected" }))).unwrap();
+        s.deliver_ready(1, &t, &ch, &mut clock);
+        s.deliver_ready(0, &t, &ch, &mut clock);
+        assert!(drained(&ev).is_empty(), "no step boundary yet");
+        s.passed_boundary();
+        s.deliver_ready(1, &t, &ch, &mut clock);
+        assert!(drained(&ev).is_empty(), "a parallel tool is still running");
+        s.deliver_ready(0, &t, &ch, &mut clock);
+        assert_eq!(drained(&ev), ["q"]);
+        assert_eq!(queued(&t), ["plain"]);
+        // interrupted before the agent wrote anything: still to be answered
+        assert!(s.awaiting_reply);
+        t.interrupt.store(true, Ordering::Relaxed);
+        s.before_update(&chunk("msg_1"), 0, &t, &ch, &mut clock);
+        assert!(s.awaiting_reply, "output after the interrupt is no answer");
+        t.interrupt.store(false, Ordering::Relaxed);
+        s.before_update(&chunk("msg_1"), 0, &t, &ch, &mut clock);
+        assert!(!s.awaiting_reply);
+    }
+
+    #[test]
+    fn a_new_step_is_a_boundary_but_its_own_thinking_is_not() {
+        let t = turn(&["q"]);
+        let (ch, ev) = recording();
+        let mut clock = RoundClock::new();
+        let mut s = AcpSteers::default();
+        s.before_update(&chunk("msg_1:reasoning:0"), 0, &t, &ch, &mut clock);
+        let (tx, rx) = oneshot::channel();
+        s.push(&t, "q".into(), msg("q"), rx);
+        tx.send(Ok(json!({ "outcome": "injected" }))).unwrap();
+        s.before_update(&chunk("msg_1"), 0, &t, &ch, &mut clock);
+        assert!(drained(&ev).is_empty());
+        s.before_update(&chunk("msg_2:reasoning:0"), 0, &t, &ch, &mut clock);
+        assert_eq!(drained(&ev), ["q"]);
+    }
+
+    #[tokio::test]
+    async fn refused_or_unread_messages_are_neither_lost_nor_repeated() {
+        let (ch, ev) = recording();
+        let mut clock = RoundClock::new();
+        // "promptRequired": the turn was just ending, so it stays queued
+        let t = turn(&["q"]);
+        let mut s = AcpSteers::default();
+        let (tx, rx) = oneshot::channel();
+        s.push(&t, "q".into(), msg("q"), rx);
+        tx.send(Ok(json!({ "outcome": "promptRequired", "reason": "noRunningTurn" }))).unwrap();
+        assert!(!s.finish(&t, &ch, &mut clock).await);
+        assert_eq!(queued(&t), ["q"]);
+        assert!(drained(&ev).is_empty());
+        crate::work_agent::agent_remove_msg(&t, "q").unwrap();
+        // taken, then the round was cut short: shown once, still to be answered
+        let t = turn(&["q"]);
+        let (tx, rx) = oneshot::channel();
+        s.push(&t, "q".into(), msg("q"), rx);
+        tx.send(Ok(json!({ "outcome": "injected" }))).unwrap();
+        assert!(s.finish(&t, &ch, &mut clock).await);
+        assert_eq!(drained(&ev), ["q"]);
+        assert!(queued(&t).is_empty());
+    }
 }
