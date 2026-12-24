@@ -157,10 +157,12 @@ pub(super) async fn change_turn(
         {
             return Ok(json!({"notice": "Nothing to undo — last user message has no reply yet."}));
         }
-        (Some(RemovedTurn {
-            index,
-            messages: messages.drain(index..index + 2).collect(),
-        }), false)
+        let mut gone: Vec<Value> = messages.drain(index..index + 2).collect();
+        // redo is the only copy left once the rows are gone: keep the
+        // pictures themselves, a reference could not be resolved any more
+        let db = st.db.as_ref().ok_or("no server db")?;
+        server_store::hydrate_images(db, &id, &mut gone).await?;
+        (Some(RemovedTurn { index, messages: gone }), false)
     };
     let db = st.db.as_ref().ok_or("no server db")?;
     let (notice, moved_files) = if context_only {
@@ -240,6 +242,28 @@ async fn result(st: &BridgeState, id: &str, notice: Option<String>) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn undo_then_redo_keeps_the_pictures() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        server_store::init_schema(&db).await.unwrap();
+        let png = "data:image/png;base64,AAAA";
+        let chat = json!({"id": "pics", "title": "P", "createdAt": 1, "mode": "work", "messages": [
+            {"role": "user", "content": "look", "images": [png]},
+            {"role": "assistant", "content": "nice", "model": "m"},
+        ]});
+        server_store::merge_json(&db, &json!([chat]), vec![], &Default::default()).await.unwrap();
+        let st = Arc::new(BridgeState { db: Some(db.clone()), ..Default::default() });
+        let args = json!({"id": "pics"});
+        let cleared = clear_context(&st, &args).await.unwrap();
+        assert!(cleared.to_string().contains("vicuna-img:") && !cleared.to_string().contains("base64"));
+        change_turn(&st, &args, false).await.unwrap(); // the clear marker
+        change_turn(&st, &args, false).await.unwrap(); // the photo turn
+        assert_eq!(transcript(&server_store::load_chat(&db, "pics").await.unwrap().unwrap()).len(), 0);
+        change_turn(&st, &args, true).await.unwrap();
+        let back = server_store::load_chat(&db, "pics").await.unwrap().unwrap();
+        assert_eq!(back["messages"][0]["images"], json!([png]));
+    }
 
     #[tokio::test]
     async fn undo_across_clear_preserves_file_history() {

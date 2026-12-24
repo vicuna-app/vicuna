@@ -85,10 +85,37 @@ fn chat_message(v: &Value) -> Option<ChatMessage> {
         "role": v.get("role").and_then(Value::as_str).unwrap_or("user"),
         "content": v.get("content").and_then(Value::as_str).unwrap_or(""),
     });
-    if let Some(imgs) = v.get("images").filter(|i| i.as_array().is_some_and(|a| !a.is_empty())) {
-        o["images"] = imgs.clone();
+    let imgs: Vec<&Value> = v["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| !x.as_str().is_some_and(crate::server_store::is_image_ref))
+        .collect();
+    if !imgs.is_empty() {
+        o["images"] = json!(imgs);
     }
     serde_json::from_value(o).ok()
+}
+
+/// A window holds stored pictures as references and never sends those to a
+/// model, so regenerating a photo message would lose the photo: give the
+/// prompt (the last user message before the reply) its stored pictures back.
+pub(super) async fn restore_prompt_images(
+    db: &crate::server_store::Pool,
+    session: &str,
+    before: &[Value],
+    messages: &mut [ChatMessage],
+) -> Result<(), String> {
+    let Some(stored) = before.iter().rfind(|m| m["role"] == "user") else { return Ok(()) };
+    let has_ref = stored["images"].as_array().into_iter().flatten().filter_map(Value::as_str).any(crate::server_store::is_image_ref);
+    let Some(prompt) = messages.iter_mut().rfind(|m| m.role == "user") else { return Ok(()) };
+    if !has_ref || stored["content"].as_str() != Some(prompt.content.as_str()) {
+        return Ok(());
+    }
+    let mut one = [stored.clone()];
+    crate::server_store::hydrate_images(db, session, &mut one).await?;
+    prompt.images = chat_message(&one[0]).and_then(|m| m.images);
+    Ok(())
 }
 
 pub struct LaunchParams {
@@ -512,7 +539,7 @@ async fn finalize(st: Arc<BridgeState>, rs: Arc<Mutex<RecState>>, uuid: String, 
 
 async fn report_to_lead(st: &Arc<BridgeState>, worker: &str, lead: &str, reply: &str, stopped: bool, hops: u32) {
     let Some(db) = &st.db else { return };
-    let Ok(Some(w)) = crate::server_store::load_chat(db, worker).await else { return };
+    let Ok(Some(w)) = crate::server_store::load_chat_light(db, worker).await else { return };
     let extra = parse_extra(&w);
     let engine = crate::work_engine::effective_engine(extra.engine.as_deref());
     let model = if extra.engine.is_some() { extra.work_model.clone() } else { engine.saved_model() };
@@ -617,7 +644,7 @@ fn broadcast_rec_event(st: &BridgeState, turn_id: &str, ev: &Value) {
 /// `{id, title}` of a sending session, for the queued chip's label.
 async fn sender_of(st: &BridgeState, id: &str) -> Value {
     let title = match &st.db {
-        Some(db) => crate::server_store::load_chat(db, id).await.ok().flatten().and_then(|c| c["title"].as_str().map(String::from)),
+        Some(db) => crate::server_store::load_chat_light(db, id).await.ok().flatten().and_then(|c| c["title"].as_str().map(String::from)),
         None => None,
     };
     json!({ "id": id, "title": title.unwrap_or_default() })
@@ -715,7 +742,7 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
         return Err(format!("session {chat_id} already has a Work turn running"));
     }
     let db = st.db.as_ref().ok_or("no server db")?;
-    let chat = crate::server_store::load_chat(db, chat_id)
+    let chat = crate::server_store::load_chat_light(db, chat_id)
         .await?
         .ok_or_else(|| format!("session {chat_id} no longer exists"))?;
     if chat.get("mode").and_then(Value::as_str) != Some("work") {
@@ -748,8 +775,13 @@ pub async fn start_server_turn(st: &Arc<BridgeState>, chat_id: &str, user_msgs: 
     persist::stamp_message(&mut ph, created);
     messages.push(ph);
     crate::server_store::write_messages(db, chat_id, &messages, Some(now_ms())).await?;
-    let native: Vec<ChatMessage> =
-        persist::compacted_history(&messages[..messages.len() - 1]).iter().filter_map(chat_message).collect();
+    // engines are only sent the last user message's pictures; earlier ones stay
+    // references in the recorder and never reach a model
+    let mut history = persist::compacted_history(&messages[..messages.len() - 1]);
+    if let Some(i) = history.iter().rposition(|m| m["role"] == "user") {
+        crate::server_store::hydrate_images(db, chat_id, &mut history[i..=i]).await?;
+    }
+    let native: Vec<ChatMessage> = history.iter().filter_map(chat_message).collect();
     let idx = messages.len() - 1;
     let rec = Recorder::new(chat_id, messages, idx, pick.clone(), engine.id());
     launch(
@@ -788,7 +820,7 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let report = args.get("report").and_then(Value::as_bool) != Some(false);
     if action == "create" {
-        let lead = crate::server_store::load_chat(db, lead_id).await?.ok_or("calling session no longer exists")?;
+        let lead = crate::server_store::load_chat_light(db, lead_id).await?.ok_or("calling session no longer exists")?;
         let requested = arg("engine");
         let engine = if requested.is_empty() { crate::work_engine::current_engine() }
             else { Engine::parse(&requested).ok_or("unknown engine")? };
@@ -817,7 +849,7 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
     let id = if action == "set_workspace" && arg("session_id").is_empty() { lead_id.to_string() } else { arg("session_id") };
     if id.is_empty() { return Err("`session_id` is required (see list).".into()); }
     if id == lead_id && action != "set_workspace" { return Err("That is your own session.".into()); }
-    let mut chat = crate::server_store::load_chat(db, &id).await?.ok_or_else(|| format!("No session {id}."))?;
+    let mut chat = crate::server_store::load_chat_light(db, &id).await?.ok_or_else(|| format!("No session {id}."))?;
     match action {
         "status" => {
             let reply = chat["messages"].as_array().map(|messages| persist::last_reply(messages)).unwrap_or("");
@@ -825,11 +857,11 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
         }
         "permissions" => {
             let _write = st.chat_lock.lock().await;
-            let caller = crate::server_store::load_chat(db, lead_id).await?.ok_or("calling session no longer exists")?;
+            let caller = crate::server_store::load_chat_light(db, lead_id).await?.ok_or("calling session no longer exists")?;
             if extra_obj(&caller)["role"].as_str() != Some("lead") {
                 return Err("Only the lead session can view or change other sessions' permissions.".into());
             }
-            let mut chat = crate::server_store::load_chat(db, &id).await?.ok_or("session no longer exists")?;
+            let mut chat = crate::server_store::load_chat_light(db, &id).await?.ok_or("session no longer exists")?;
             let mut extra = extra_obj(&chat);
             let mut permissions = extra.get("permissions").filter(|v| v.is_object()).cloned().unwrap_or(json!({}));
             let mut changed = false;
@@ -873,7 +905,7 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
         }
         "archive" | "unarchive" | "set_workspace" => {
             let _write = st.chat_lock.lock().await;
-            chat = crate::server_store::load_chat(db, &id).await?.ok_or("session no longer exists")?;
+            chat = crate::server_store::load_chat_light(db, &id).await?.ok_or("session no longer exists")?;
             if action == "set_workspace" {
                 if id != lead_id && live_turn(st,&id).is_some() { return Err("Session is running; stop it or wait first.".into()); }
                 chat["workspace"] = json!(crate::work_validate_root_logic(arg("workspace")).await?);
@@ -895,19 +927,19 @@ async fn session_control(st: &Arc<BridgeState>, lead_id: &str, action: &str, arg
 
 // ---------- `vicuna session …` (CLI) ----------
 
-/// A session id or unique prefix of one.
+/// A session by id or unique prefix of one (pictures as references).
 async fn resolve_session(db: &crate::server_store::Pool, id: &str) -> Result<Value, String> {
     let id = id.trim();
     if id.is_empty() {
         return Err("session id required".into());
     }
-    if let Some(c) = crate::server_store::load_chat(db, id).await? {
+    if let Some(c) = crate::server_store::load_chat_light(db, id).await? {
         return Ok(c);
     }
-    let chats = crate::server_store::load_chats(db).await?;
+    let chats = crate::server_store::load_chat_list_compact(db).await?;
     let hits: Vec<&str> = chats.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str()).filter(|c| c.starts_with(id)).collect();
     match hits.as_slice() {
-        [one] => crate::server_store::load_chat(db, one).await?.ok_or_else(|| format!("no session {id}")),
+        [one] => crate::server_store::load_chat_light(db, one).await?.ok_or_else(|| format!("no session {id}")),
         [] => Err(format!("no session matches {id}")),
         many => Err(format!("{id} is ambiguous: {} sessions match ({}…)", many.len(), many.iter().take(3).map(|s| &s[..8.min(s.len())]).collect::<Vec<_>>().join(", "))),
     }
@@ -1021,7 +1053,7 @@ pub async fn cli_session(st: &Arc<BridgeState>, action: &str, args: &Value) -> R
             if !prompt.is_empty() {
                 start_server_turn(st, &id, vec![json!({ "role": "user", "content": prompt })], None).await?;
             }
-            let c = crate::server_store::load_chat(db, &id).await?.ok_or("session vanished")?;
+            let c = crate::server_store::load_chat_light(db, &id).await?.ok_or("session vanished")?;
             return Ok(session_row(st, &c));
         }
         _ => {}
@@ -1031,7 +1063,9 @@ pub async fn cli_session(st: &Arc<BridgeState>, action: &str, args: &Value) -> R
     match action {
         "get" => {
             let mut row = session_row(st, &chat);
-            row["messages"] = chat["messages"].clone();
+            let mut msgs = chat["messages"].as_array().cloned().unwrap_or_default();
+            crate::server_store::hydrate_images(db, &id, &mut msgs).await?;
+            row["messages"] = json!(msgs);
             if args.get("omit_images").and_then(Value::as_bool) == Some(true) {
                 omit_images(&mut row, &id);
             }
@@ -1090,7 +1124,7 @@ pub async fn cli_session(st: &Arc<BridgeState>, action: &str, args: &Value) -> R
         }
         "update" | "archive" | "unarchive" => {
             let _write = st.chat_lock.lock().await;
-            let mut chat = crate::server_store::load_chat(db, &id).await?.ok_or("session no longer exists")?;
+            let mut chat = crate::server_store::load_chat_light(db, &id).await?.ok_or("session no longer exists")?;
             let mut extra = extra_obj(&chat);
             if action != "update" {
                 if action == "archive" && extra["role"] == "lead" {
@@ -1129,7 +1163,7 @@ pub async fn cli_session(st: &Arc<BridgeState>, action: &str, args: &Value) -> R
             if !out.conflicts.is_empty() {
                 return Err("the session is being written by a running turn; try again when it settles".into());
             }
-            let c = crate::server_store::load_chat(db, &id).await?.ok_or("session vanished")?;
+            let c = crate::server_store::load_chat_light(db, &id).await?.ok_or("session vanished")?;
             Ok(session_row(st, &c))
         }
         other => Err(format!("unknown session action {other}")),
@@ -1526,7 +1560,7 @@ pub async fn schedule_control(st: &BridgeState, caller: &str, lead: bool, action
             if !may(&target) {
                 return Err(lead_only.into());
             }
-            let chat = crate::server_store::load_chat(db, &target).await?.ok_or(format!("no session {target}"))?;
+            let chat = crate::server_store::load_chat_light(db, &target).await?.ok_or(format!("no session {target}"))?;
             if chat.get("mode").and_then(Value::as_str) != Some("work") {
                 return Err("scheduled items can only target Work sessions".into());
             }
@@ -1552,7 +1586,7 @@ async fn deliver_scheduled(st: &Arc<BridgeState>, it: &Value) -> Result<(), Stri
         msg["images"] = imgs.clone();
     }
     if let Some(cid) = it.get("chatId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        if let Some(c) = crate::server_store::load_chat(db, cid).await? {
+        if let Some(c) = crate::server_store::load_chat_light(db, cid).await? {
             if c.get("mode").and_then(Value::as_str) == Some("work") {
                 return deliver(st, cid, msg).await;
             }
@@ -1602,7 +1636,7 @@ async fn handle_wakeup(st: &Arc<BridgeState>, turn: &Arc<TurnState>, chat_id: &s
         Err(e) => json!({ "ok": false, "error": e }),
         Ok(at) => {
             let chat = match &st.db {
-                Some(db) => crate::server_store::load_chat(db, chat_id).await.ok().flatten(),
+                Some(db) => crate::server_store::load_chat_light(db, chat_id).await.ok().flatten(),
                 None => None,
             };
             let s = |k: &str| chat.as_ref().and_then(|c| c.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1641,6 +1675,27 @@ pub fn spawn_scheduler(st: Arc<BridgeState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn regenerating_a_photo_message_sends_the_photo() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::server_store::init_schema(&db).await.unwrap();
+        let (a, b) = ("data:image/png;base64,AAAA", "data:image/png;base64,BBBB");
+        let chat = json!({"id": "s", "title": "S", "createdAt": 1, "mode": "work", "messages": [
+            {"role": "user", "content": "first", "images": [a]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "look", "images": [b]},
+        ]});
+        crate::server_store::merge_json(&db, &json!([chat]), vec![], &Default::default()).await.unwrap();
+        let light = crate::server_store::load_chat_light(&db, "s").await.unwrap().unwrap();
+        let rows = light["messages"].as_array().unwrap();
+        // what the window sends: references already dropped
+        let mut native: Vec<ChatMessage> = rows.iter().filter_map(chat_message).collect();
+        assert!(native.iter().all(|m| m.images.is_none()));
+        restore_prompt_images(&db, "s", rows, &mut native).await.unwrap();
+        assert_eq!(native[2].images.as_deref(), Some(&[b.to_string()][..]));
+        assert!(native[0].images.is_none(), "earlier pictures stay out");
+    }
 
     #[tokio::test]
     async fn assistant_images_record_persist_and_dedupe() {
