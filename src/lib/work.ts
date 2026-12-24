@@ -522,6 +522,7 @@ export type WorkAgentEvent =
   // left it untaken; `from` = the session that sent it
   | { type: "queued"; id: string; message: ChatMsg; from?: { id: string; title?: string } }
   | { type: "queueremoved"; ids: string[] }
+  | { type: "queuedafterstep"; ids: string[] }
   | { type: "toolstart"; name: string; args: Record<string, any> }
   | { type: "toolend"; name: string; output: string }
   | { type: "askrequest"; ask_id: string; question: string; options: string[]; multi?: boolean }
@@ -569,8 +570,8 @@ export async function setWorkApproval(ask: boolean): Promise<WorkEngineInfo> {
   return await invokeCmd<WorkEngineInfo>("work_set_approval", { ask });
 }
 
-/** Follow-ups while a turn runs: true = interrupt and send now (default),
- *  false = queue until the agent finishes. Applies to windows, Telegram
+/** Follow-ups while a turn runs: true = the agent reads them once its
+ *  running command ends (default), false = queue until it finishes. Applies to windows, Telegram
  *  and bridge plugins alike (server-side). */
 export async function setWorkSendNow(sendNow: boolean): Promise<WorkEngineInfo> {
   return await invokeCmd<WorkEngineInfo>("work_set_send_now", { sendNow });
@@ -586,6 +587,23 @@ export async function sendWorkAgentNow(turnId: string, msgId: string): Promise<b
     return !!r?.soft;
   } catch {
     return false; // older server / turn gone: use the stop path
+  }
+}
+
+/** Deliver a queued message after the current step: the running tool call
+ *  finishes, then the agent reads it, in the same turn. "late" = it already
+ *  left the queue (or the turn ended), "unsupported" = older server: it just
+ *  stays queued. Other failures throw. */
+export async function sendWorkAgentAfterStep(turnId: string, msgId: string): Promise<"ok" | "late" | "unsupported"> {
+  if (useLocalIpc()) return "unsupported";
+  try {
+    const r = (await bridgeInvoke("work_agent_send_after_step", { turnId, msgId })) as { accepted?: boolean } | null;
+    return r?.accepted ? "ok" : "late";
+  } catch (e) {
+    const m = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+    if (m.includes("unknown bridge command")) return "unsupported";
+    if (m.includes("unknown turn")) return "late";
+    throw e;
   }
 }
 
@@ -813,13 +831,16 @@ export async function queueWorkAgentMsg(turnId: string, id: string, message: Cha
   await invokeCmd<void>("work_agent_queue", { turnId, id, message, remoteClient: backendIsElsewhere(), ...(from ? { from } : {}) });
 }
 
-/** Drop a still-queued steering prompt (composer chip removed). */
-export async function removeWorkAgentMsg(turnId: string, id: string): Promise<void> {
+/** Drop a still-queued steering prompt (composer chip removed). False: the
+ *  engine already holds it and will read it. */
+export async function removeWorkAgentMsg(turnId: string, id: string): Promise<boolean> {
   try {
     await invokeCmd<void>("work_agent_remove", { turnId, id });
-  } catch {
-    /* turn already gone */
+  } catch (e) {
+    return !String(e instanceof Error ? e.message : e).includes("already has this message");
+    /* else: turn already gone */
   }
+  return true;
 }
 
 /** Answer a live `ask` card (answer or dismissal text). */

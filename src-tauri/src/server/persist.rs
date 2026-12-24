@@ -129,7 +129,7 @@ pub fn is_content_event(kind: &str) -> bool {
         kind,
         "token" | "think" | "model" | "roundstart" | "roundend" | "displaynote" | "queuedrained" | "toolstart" | "toolend"
             | "bgcompleted" | "contextcompacted" | "status"
-            | "queued" | "queueremoved"
+            | "queued" | "queueremoved" | "queuedafterstep"
     )
 }
 
@@ -322,6 +322,13 @@ impl Recorder {
             "queueremoved" => {
                 let ids: Vec<String> = ev.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                 self.pending_queue.retain(|q| !ids.iter().any(|id| q["id"] == id.as_str()));
+            }
+            "queuedafterstep" => {
+                for id in ev.get("ids").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(q) = self.pending_queue.iter_mut().find(|q| q["id"] == *id) {
+                        q["afterStep"] = json!(true);
+                    }
+                }
             }
             "queuedrained" => {
                 let ids: Vec<String> = ev.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -768,6 +775,8 @@ mod tests {
         r.apply(&json!({"type": "queueremoved", "ids": ["q9"]}), "");
         assert_eq!(r.snapshot()["pendingQueue"].as_array().unwrap().len(), 1);
         // queued prompt: user bubble + fresh assistant bubble, index moves
+        r.apply(&json!({"type": "queuedafterstep", "ids": ["q1", "q9"]}), "");
+        assert_eq!(r.snapshot()["pendingQueue"][0]["afterStep"], true, "a reattaching window labels it");
         r.apply(&json!({"type": "queuedrained", "ids": ["q1"], "messages": [{"role": "user", "content": "and now?"}]}), "");
         assert_eq!(r.messages.len(), 4);
         assert_eq!(r.cur, 3);

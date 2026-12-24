@@ -36,6 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::acp::{self, AcpState, McpSnapshot};
 use crate::opencode::OpencodeModel;
 use crate::work_agent::{emit_ev, TurnState, WorkAgentEvent};
+use crate::steer::{self, RoundClock};
 use crate::work_engine::Engine;
 use crate::ChatMessage;
 
@@ -72,6 +73,34 @@ fn may_close_stdin(background_tasks: usize, owed_rounds: usize) -> bool {
 fn self_started_rounds(msg: &Value) -> usize {
     usize::from(msg.get("type").and_then(|t| t.as_str()) == Some("system")
         && msg.get("subtype").and_then(|s| s.as_str()) == Some("task_notification"))
+}
+
+/// A message written to Claude mid-round ("send after this step"). Claude
+/// takes it at its next tool boundary (or as a round of its own when it was
+/// just finishing) and says so with `command_lifecycle` events for our uuid.
+struct Steer {
+    id: String,
+    msg: ChatMessage,
+    uuid: String,
+    sent: Instant,
+    /// asked Claude to give it back (chip removed, Stop, Send now)
+    withdrawn: bool,
+}
+
+impl Steer {
+    fn withdraw(&mut self, w: &mpsc::UnboundedSender<String>) {
+        if !std::mem::replace(&mut self.withdrawn, true) {
+            let _ = w.send(line(&control_request(&format!("vicuna-withdraw-{}", self.uuid), json!({ "subtype": "cancel_async_message", "message_uuid": self.uuid }))));
+        }
+    }
+}
+
+/// (uuid, state) of a `command_lifecycle` event.
+fn lifecycle(msg: &Value) -> Option<(&str, &str)> {
+    if msg.get("type")?.as_str()? != "command_lifecycle" {
+        return None;
+    }
+    Some((msg.get("command_uuid")?.as_str()?, msg.get("state")?.as_str()?))
 }
 
 /// A notification merged into Vicuna's round never gets a `result` of its own:
@@ -608,7 +637,7 @@ async fn run_process(
     let mut lines = BufReader::new(stdout).lines();
     let mut tools: HashMap<String, String> = HashMap::new();
     let mut output_chars = 0usize;
-    let mut started = Instant::now();
+    let mut clock = RoundClock::new();
     let mut got_output = false;
     let mut interrupted_at: Option<Instant> = None;
     // the interrupt came from Send now: keep the process, prompt again
@@ -625,6 +654,11 @@ async fn run_process(
     // a `result` arrived while background tasks kept stdin open
     let mut idle_waiting = false;
     let mut last_activity = Instant::now();
+    let mut steers: Vec<Steer> = Vec::new();
+    // this CLI reports `command_lifecycle` (older ones took the line silently)
+    let mut has_lifecycle = false;
+    // false between a `result` and the next round's first output
+    let mut round_active = true;
     let outcome: Result<(), RunError> = loop {
         tokio::select! {
             next = lines.next_line() => {
@@ -646,6 +680,35 @@ async fn run_process(
                     bg_tasks = n;
                 }
                 owed_rounds += self_started_rounds(&msg);
+                if let Some((uuid, st)) = lifecycle(&msg) {
+                    has_lifecycle = true;
+                    if let Some(i) = steers.iter().position(|s| s.uuid == uuid) {
+                        match st {
+                            "started" => {
+                                if !round_active {
+                                    // too late for a tool boundary: it opens its own round
+                                    round_active = true;
+                                    owed_rounds += 1;
+                                    idle_waiting = false;
+                                    output_chars = 0;
+                                    clock = RoundClock::new();
+                                }
+                                let s = steers.remove(i);
+                                steer::deliver(turn, on_event, stop, vec![(s.id, s.msg)], &mut clock);
+                            }
+                            "cancelled" | "discarded" => {
+                                steers.remove(i); // still in the queue unless the user removed it
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if matches!(msg.get("type").and_then(|t| t.as_str()), Some("assistant" | "stream_event"))
+                    || (msg["type"] == "system" && msg["subtype"] == "init")
+                {
+                    round_active = true;
+                }
                 match msg.get("type").and_then(|t| t.as_str()) {
                     Some("system") if msg.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
                         got_output = true;
@@ -669,13 +732,15 @@ async fn run_process(
                         got_output = true;
                         owed_rounds = owed_rounds.saturating_sub(1);
                         let gen_ms = msg.get("duration_ms").and_then(|d| d.as_u64())
-                            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                            .unwrap_or_else(|| clock.elapsed_ms());
+                        round_active = false;
                         let out_tokens = msg.pointer("/usage/output_tokens").and_then(|t| t.as_f64());
                         let secs = (gen_ms as f64 / 1000.0).max(0.001);
                         let gen_tps = out_tokens.map(|t| t / secs)
                             .or_else(|| (output_chars > 0).then(|| (output_chars as f64 / 4.0) / secs));
                         let gen_cost = msg.get("total_cost_usd").and_then(|c| c.as_f64());
-                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms, gen_tps, gen_cost });
+                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms: clock.rest(gen_ms), gen_tps, gen_cost });
+                        clock = RoundClock::new();
                         let soft_done = soft && interrupted_at.is_some() && !stop.load(Ordering::Relaxed);
                         if soft_done {
                             // the interrupted round ended; the queue goes next
@@ -688,6 +753,19 @@ async fn run_process(
                         }
                         if stop.load(Ordering::Relaxed) {
                             writer = None;
+                            continue;
+                        }
+                        // a CLI without lifecycle events took it without saying
+                        // so; its round (if it missed this one) comes next
+                        if !has_lifecycle && !steers.is_empty() {
+                            owed_rounds += 1;
+                            idle_waiting = false;
+                            let items = steers.drain(..).map(|s| (s.id, s.msg)).collect();
+                            steer::deliver(turn, on_event, stop, items, &mut clock);
+                        }
+                        // Claude already holds the next prompt: let it run first
+                        if steers.iter().any(|s| !s.withdrawn) {
+                            idle_waiting = true;
                             continue;
                         }
                         // queued messages run as the next prompt of this turn
@@ -710,18 +788,47 @@ async fn run_process(
                             let _ = w.send(line(&user_line(content_blocks(&t, &imgs))));
                         }
                         output_chars = 0;
-                        started = Instant::now();
+                        round_active = true;
                         emit_ev(on_event, stop, WorkAgentEvent::RoundStart { mode: "continue".into() });
                     }
                     _ => {
+                        let mut tool_ended = false;
                         for ev in translate(&msg, &mut tools, &mut output_chars) {
                             got_output = true;
+                            tool_ended |= matches!(ev, WorkAgentEvent::ToolEnd { .. });
                             emit_ev(on_event, stop, ev);
+                        }
+                        if tool_ended && !has_lifecycle {
+                            let (gone, keep) = std::mem::take(&mut steers).into_iter().partition(|s| s.sent.elapsed() > Duration::from_secs(2));
+                            steers = keep;
+                            let items = Vec::<Steer>::into_iter(gone).map(|s| (s.id, s.msg)).collect();
+                            steer::deliver(turn, on_event, stop, items, &mut clock);
                         }
                     }
                 }
             }
             _ = stop_tick.tick() => {
+                if let Some(w) = writer.as_ref().filter(|_| interrupted_at.is_none()) {
+                    if crate::work_agent::round_should_end(turn) {
+                        // given back before the interrupt, so Claude doesn't
+                        // run them as its next round
+                        steers.iter_mut().for_each(|s| s.withdraw(w));
+                    } else {
+                        for (id, msg) in steer::take_requests(turn) {
+                            if steers.iter().any(|s| s.id == id && !s.withdrawn) {
+                                continue;
+                            }
+                            let (t, imgs) = acp::messages_text(turn, std::slice::from_ref(&msg));
+                            let uuid = crate::server::turns::uuid();
+                            let mut l = user_line(content_blocks(&t, &imgs));
+                            l["uuid"] = json!(uuid);
+                            let _ = w.send(line(&l));
+                            steers.push(Steer { id, msg, uuid, sent: Instant::now(), withdrawn: false });
+                        }
+                        // chip removed meanwhile
+                        steers.iter_mut().filter(|s| !steer::is_queued(turn, &s.id)).for_each(|s| s.withdraw(w));
+                    }
+                }
                 if (stop.load(Ordering::Relaxed) || (turn.interrupt.load(Ordering::Relaxed) && writer.is_some())) && interrupted_at.is_none() {
                     interrupted_at = Some(Instant::now());
                     soft = !stop.load(Ordering::Relaxed);
@@ -729,7 +836,7 @@ async fn run_process(
                         let _ = w.send(line(&control_request("vicuna-stop", json!({ "subtype": "interrupt" }))));
                     }
                 }
-                let grace = if owed_rounds > 0 { OWED_ROUND_GRACE } else { BG_RESUME_GRACE };
+                let grace = if owed_rounds > 0 || !steers.is_empty() { OWED_ROUND_GRACE } else { BG_RESUME_GRACE };
                 if idle_waiting && bg_tasks == 0 && writer.is_some() && last_activity.elapsed() > grace {
                     writer = None; // jobs done but Claude never resumed
                 }
@@ -755,6 +862,25 @@ async fn run_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steered_message_lifecycle_is_read() {
+        // captured from claude 2.1.358
+        let ev = json!({"type":"command_lifecycle","command_uuid":"1111","state":"started","uuid":"a032","session_id":"s"});
+        assert_eq!(lifecycle(&ev), Some(("1111", "started")));
+        assert_eq!(lifecycle(&json!({"type":"system","subtype":"init"})), None);
+    }
+
+    #[tokio::test]
+    async fn a_steered_message_is_withdrawn_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Steer { id: "q".into(), msg: crate::steer::tests::msg("x"), uuid: "u1".into(), sent: Instant::now(), withdrawn: false };
+        s.withdraw(&tx);
+        s.withdraw(&tx);
+        let v: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(v["request"], json!({"subtype":"cancel_async_message","message_uuid":"u1"}));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn stdin_stays_open_while_background_tasks_run() {

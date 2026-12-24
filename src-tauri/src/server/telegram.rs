@@ -1063,7 +1063,12 @@ async fn handle_update(st: &Arc<BridgeState>, sid: &str, u: &Value) -> Result<()
     };
     if queued {
         let kb = json!({"inline_keyboard": [[{"text": "⚡ Send now", "callback_data": "sn"}]]});
-        send_text(&token, chat, "📨 Queued for the running turn. Tap Send now (or /send_now) to interrupt it and send right away.", Some(kb)).await;
+        let text = if crate::work_engine::send_now_default() {
+            "📨 Waiting for the current command to finish. Tap Send now (or /send_now) to interrupt it."
+        } else {
+            "📨 Queued for the running turn. Tap Send now (or /send_now) to interrupt it and send right away."
+        };
+        send_text(&token, chat, text, Some(kb)).await;
     }
     if let Some((tid, _)) = live_turn(st, sid) {
         follow(st.clone(), token, chat, sid.to_string(), tid);

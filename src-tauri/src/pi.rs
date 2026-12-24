@@ -40,6 +40,7 @@ use crate::opencode::{
     common_dirs, find_exe_in, home_dir, parse_version, read_model_from, write_model_to, OpencodeModel, WorkEngineInfo,
 };
 use crate::work_agent::{emit_ev, TurnState, WorkAgentEvent};
+use crate::steer::{self, RoundClock};
 use crate::work_engine::Engine;
 use crate::ChatMessage;
 
@@ -559,6 +560,25 @@ pub fn prompt_record(id: &str, text: &str, images: &Option<Vec<String>>) -> Valu
     rec
 }
 
+/// `steer`: pi delivers it once the running tool calls are done, before its
+/// next model request.
+fn steer_record(text: &str, images: &Option<Vec<String>>) -> Value {
+    let mut rec = prompt_record("vicuna-steer", text, images);
+    rec["type"] = json!("steer");
+    rec
+}
+
+/// The text of a user message pi just took into the conversation.
+fn steered_text(msg: &Value) -> Option<String> {
+    if msg.get("type")?.as_str()? != "message_start" || msg.pointer("/message/role")?.as_str()? != "user" {
+        return None;
+    }
+    Some(match msg.pointer("/message/content")? {
+        Value::String(s) => s.clone(),
+        c => c.as_array()?.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(""),
+    })
+}
+
 /// End pi's process group (pi and every command it started).
 fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
@@ -754,7 +774,10 @@ async fn run_process(
     // split only on LF (JSON strings may hold U+2028)
     let mut lines = BufReader::new(stdout).split(b'\n');
     let mut tr = Translator::default();
-    let mut started = Instant::now();
+    let mut clock = RoundClock::new();
+    // messages pi holds until its next step ("send after this step"), with
+    // the exact text sent: pi echoes it as a user message when it takes it
+    let mut steers: Vec<(String, ChatMessage, String)> = Vec::new();
     let mut got_output = false;
     let mut aborted_at: Option<Instant> = None;
     let mut writer = Some(writer);
@@ -805,12 +828,20 @@ async fn run_process(
                     }
                     Some("agent_settled") => {
                         got_output = true;
-                        let gen_ms = started.elapsed().as_millis() as u64;
+                        if !steers.is_empty() {
+                            // too late for this run: take them back and send
+                            // them as the next prompt below
+                            steers.clear();
+                            if let Some(w) = &writer {
+                                let _ = w.send(line(&json!({ "id": "vicuna-clear", "type": "clear_queue" })));
+                            }
+                        }
+                        let gen_ms = clock.elapsed_ms();
                         let secs = (gen_ms as f64 / 1000.0).max(0.001);
                         let gen_tps = (tr.output_tokens > 0.0).then(|| tr.output_tokens / secs)
                             .or_else(|| (tr.output_chars > 0).then(|| (tr.output_chars as f64 / 4.0) / secs));
                         let gen_cost = (tr.cost > 0.0).then_some(tr.cost);
-                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms, gen_tps, gen_cost });
+                        emit_ev(on_event, stop, WorkAgentEvent::RoundEnd { gen_ms: clock.rest(gen_ms), gen_tps, gen_cost });
                         let aborted = msg.get("aborted").and_then(|a| a.as_bool()).unwrap_or(false);
                         if let Some(e) = tr.error.take() {
                             if !stop.load(Ordering::Relaxed) && !aborted {
@@ -837,10 +868,14 @@ async fn run_process(
                         tr.output_chars = 0;
                         tr.output_tokens = 0.0;
                         tr.cost = 0.0;
-                        started = Instant::now();
+                        clock = RoundClock::new();
                         emit_ev(on_event, stop, WorkAgentEvent::RoundStart { mode: "continue".into() });
                     }
                     _ => {
+                        if let Some(i) = steered_text(&msg).and_then(|t| steers.iter().position(|(_, _, s)| *s == t)) {
+                            let (id, m, _) = steers.remove(i);
+                            steer::deliver(turn, on_event, stop, vec![(id, m)], &mut clock);
+                        }
                         for ev in tr.translate(&msg) {
                             got_output = true;
                             emit_ev(on_event, stop, ev);
@@ -849,6 +884,29 @@ async fn run_process(
                 }
             }
             _ = stop_tick.tick() => {
+                if let Some(w) = writer.as_ref().filter(|_| aborted_at.is_none()) {
+                    let before = steers.len();
+                    let stopping = stop.load(Ordering::Relaxed);
+                    steers.retain(|(id, _, _)| !stopping && steer::is_queued(turn, id));
+                    if steers.len() < before {
+                        // removed chip or Stop: pi can only drop its whole
+                        // queue, so the rest go in again
+                        let _ = w.send(line(&json!({ "id": "vicuna-clear", "type": "clear_queue" })));
+                        for (_, m, t) in &steers {
+                            let _ = w.send(line(&steer_record(t, &m.images)));
+                        }
+                    }
+                    if !stopping {
+                        for (id, m) in steer::take_requests(turn) {
+                            if steers.iter().any(|(i, _, _)| *i == id) {
+                                continue;
+                            }
+                            let (t, imgs) = acp::messages_text(turn, std::slice::from_ref(&m));
+                            let _ = w.send(line(&steer_record(&t, &imgs)));
+                            steers.push((id, m, t));
+                        }
+                    }
+                }
                 if stop.load(Ordering::Relaxed) && aborted_at.is_none() {
                     aborted_at = Some(Instant::now());
                     // open ask cards answer "cancelled" (Deny) as their senders drop
@@ -876,6 +934,18 @@ async fn run_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_records_and_their_echo() {
+        let r = steer_record("hi", &Some(vec!["data:image/png;base64,AAAA".into()]));
+        assert_eq!((r["type"].as_str(), r["message"].as_str()), (Some("steer"), Some("hi")));
+        assert_eq!(r["images"][0]["data"], "AAAA");
+        // captured from pi 1.5.0: the message enters the conversation
+        let ev = json!({"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}});
+        assert_eq!(steered_text(&ev).as_deref(), Some("hi"));
+        assert_eq!(steered_text(&json!({"type":"message_start","message":{"role":"assistant","content":[]}})), None);
+        assert_eq!(steered_text(&json!({"type":"queue_update","steering":["hi"]})), None);
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

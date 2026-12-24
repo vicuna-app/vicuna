@@ -30,6 +30,7 @@ pub mod fx;
 pub mod pi;
 pub mod work_engine;
 pub mod work_agent;
+pub mod steer;
 pub mod work_usage;
 pub mod vicuna_mcp;
 pub mod session_insight;

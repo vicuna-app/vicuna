@@ -54,9 +54,9 @@
   import { isPluginEngine, pluginHarnessName, pluginEngineIcon } from "$lib/pluginHarness";
   import { sessionPick, missingHarnessReason, handoffAt, labelHarness, workspaceHandoffLabels, latestSummaryIndex, canClearContext, isAssistantReply, undoMessageRange, latestContextStartIndex } from "$lib/sessionEngine";
   import { workContextTokens, workWindowSource, harnessSpent } from "$lib/ctxUsage";
-  import { followUpSendsNow, parseSendNow, runningPlaceholder, queuedHint, queuedFromLabel, mergeQueued, type QueuedFrom } from "$lib/followUp";
+  import { followUpSendsNow, parseSendNow, runningPlaceholder, queuedHint, queuedFromLabel, mergeQueued, markAfterStep, type QueuedFrom } from "$lib/followUp";
   import { promptHistoryStepDir, historyCaretPos } from "$lib/promptHistory";
-  import { formatToolCallHead, formatToolCallTail, formatToolResult, formatAskRecord, formatDisplayNote, listWorkTree, collectDropEntries, sanitizeRelPath, importWorkChunk, abortWorkImport, fileToBase64, stageUploadFile, renameWorkFile, deleteWorkFile, openWorkPathExternal, spawnTerm, writeTerm, resizeTerm, killTerm, completeMentionText, estimateWorkTokens, startWorkAgentTurn, stopWorkAgentTurn, workTurnLive, liveWorkTurns, liveWorkTurnsOrNull, attachWorkAgentTurn, attachWorkAgentSnapshot, queueWorkAgentMsg, removeWorkAgentMsg, answerWorkAgentAsk, ASK_LATER, workEngineInfo as fetchWorkEngineInfo, workAccountSupport, addWorkAccount, renameWorkAccount, removeWorkAccount, workSendGate, workReplyModel, listWorkModels, setWorkModel, selectWorkEngine, setWorkApproval, setWorkSendNow, sendWorkAgentNow, engineId, engineLabel, workEngineChoices, workEngineMenuItems, opencodeModelChoices, fetchWorkUsage, usageMeterTone, usageTabs, usageHoverRows, usageGaugeFrac, USAGE_POLL_INTERVAL_MS, formatUsageAge, isUsageStale, usagePollOrder, parseUsageCache, type WorkTreeEntry, type WorkAgentEvent, type WorkEngineInfo, type OpencodeModels, type WorkUsageReport } from "$lib/work";
+  import { formatToolCallHead, formatToolCallTail, formatToolResult, formatAskRecord, formatDisplayNote, listWorkTree, collectDropEntries, sanitizeRelPath, importWorkChunk, abortWorkImport, fileToBase64, stageUploadFile, renameWorkFile, deleteWorkFile, openWorkPathExternal, spawnTerm, writeTerm, resizeTerm, killTerm, completeMentionText, estimateWorkTokens, startWorkAgentTurn, stopWorkAgentTurn, workTurnLive, liveWorkTurns, liveWorkTurnsOrNull, attachWorkAgentTurn, attachWorkAgentSnapshot, queueWorkAgentMsg, removeWorkAgentMsg, answerWorkAgentAsk, ASK_LATER, workEngineInfo as fetchWorkEngineInfo, workAccountSupport, addWorkAccount, renameWorkAccount, removeWorkAccount, workSendGate, workReplyModel, listWorkModels, setWorkModel, selectWorkEngine, setWorkApproval, setWorkSendNow, sendWorkAgentNow, sendWorkAgentAfterStep, engineId, engineLabel, workEngineChoices, workEngineMenuItems, opencodeModelChoices, fetchWorkUsage, usageMeterTone, usageTabs, usageHoverRows, usageGaugeFrac, USAGE_POLL_INTERVAL_MS, formatUsageAge, isUsageStale, usagePollOrder, parseUsageCache, type WorkTreeEntry, type WorkAgentEvent, type WorkEngineInfo, type OpencodeModels, type WorkUsageReport } from "$lib/work";
   import { workTurnReconcileAction, filterStoppedLiveTurns } from "$lib/workReconcile";
   import Tooltip from "$lib/Tooltip.svelte";
   import GitPanel from "$lib/GitPanel.svelte";
@@ -542,7 +542,7 @@
    *  next round (after the tool results), never as a parallel turn */
   // `from`: another session queued it (manage_sessions send); `remote`: it
   // arrived as a server `queued` event, not from this window's composer
-  let queuedMsgs = $state<{ chatId: string; id: string; msg: ChatMsg; from?: QueuedFrom; remote?: boolean }[]>([]);
+  let queuedMsgs = $state<{ chatId: string; id: string; msg: ChatMsg; from?: QueuedFrom; remote?: boolean; afterStep?: boolean }[]>([]);
   /** queued chips the user expanded (long text is collapsed) */
   let queueExpanded = $state<string[]>([]);
   /** first Esc arms interrupt, a second Esc within 2.5s stops the agent */
@@ -2251,7 +2251,8 @@
       accountEngines = [];
     }
   }
-  /** follow-ups mid-turn: interrupt & send now (default) or queue */
+  /** follow-ups mid-turn: read once the running command ends (default) or
+   *  queue until the agent finishes */
   const followUpNow = $derived(followUpSendsNow(workEngineInfo));
   async function toggleWorkSendNow(sendNow: boolean) {
     try {
@@ -4916,7 +4917,7 @@
           return;
         }
         const id = queuePrompt(text, attachImages.length ? [...attachImages] : undefined);
-        if (id && followUpNow) sendQueuedNow(id);
+        if (id && followUpNow) void sendAfterStep(id);
       }
       return;
     }
@@ -5105,6 +5106,34 @@
 
   /** in-flight queue POSTs: a send-now must not overtake its own message */
   const queuePosts = new Map<string, Promise<unknown>>();
+  /** typed while the turn was still starting: posted once it has an id */
+  const heldQueue = new Set<string>();
+  function postHeldQueue(chatId: string, turnId: string) {
+    for (const q of queuedMsgs) {
+      if (q.chatId !== chatId || !heldQueue.delete(q.id)) continue;
+      const posted = queueWorkAgentMsg(turnId, q.id, q.msg).catch(() => {});
+      queuePosts.set(q.id, posted);
+      void posted.finally(() => queuePosts.delete(q.id));
+      if (followUpNow) void sendAfterStep(q.id);
+    }
+  }
+  /** The default for a message sent mid-turn: the running command finishes,
+   *  then the agent reads it, in the same turn. The chip's ↑ interrupts
+   *  instead. An older server just keeps it queued. */
+  async function sendAfterStep(id: string) {
+    const chatId = queuedMsgs.find((q) => q.id === id)?.chatId;
+    const turnId = chatId && workTurnIds.get(chatId);
+    if (!turnId) return; // still starting: postHeldQueue comes back to it
+    queuedMsgs = markAfterStep(queuedMsgs, [id]);
+    try {
+      await queuePosts.get(id);
+      const r = await sendWorkAgentAfterStep(turnId, id);
+      if (r !== "unsupported") return; // "late": delivered, or next in line
+    } catch (e: any) {
+      error = `Your message is queued until the agent finishes: ${typeof e === "string" ? e : (e?.message ?? String(e))}`;
+    }
+    queuedMsgs = markAfterStep(queuedMsgs, [id], false);
+  }
   function queuePrompt(text: string, images?: string[]): string | null {
     const chatId = activeId;
     if (!chatId || (!text && !images?.length)) return null;
@@ -5116,7 +5145,7 @@
       const posted = queueWorkAgentMsg(turnId, id, msg).catch(() => {});
       queuePosts.set(id, posted);
       void posted.finally(() => queuePosts.delete(id));
-    }
+    } else heldQueue.add(id);
     input = "";
     historyIndex = null;
     historyDraft = "";
@@ -5149,7 +5178,13 @@
     queuedMsgs = queuedMsgs.filter((q) => q.id !== id);
     for (const q of removed) {
       const turnId = workTurnIds.get(q.chatId);
-      if (turnId) void removeWorkAgentMsg(turnId, q.id).catch(() => {});
+      if (!turnId) continue;
+      void removeWorkAgentMsg(turnId, q.id).then((ok) => {
+        if (ok) return;
+        // too late to take back: it shows in the thread when the agent reads it
+        if (isWorkRunning(q.chatId) && !queuedMsgs.some((x) => x.id === q.id)) queuedMsgs = [...queuedMsgs, q];
+        flashNotice("The agent already has this message, so it can't be removed.");
+      });
     }
   }
 
@@ -7759,6 +7794,9 @@
           queuedMsgs = queuedMsgs.filter((q) => q.chatId !== chat.id || !gone.has(q.id));
           break;
         }
+        case "queuedafterstep":
+          queuedMsgs = markAfterStep(queuedMsgs, ev.ids ?? []);
+          break;
         case "queuedrained": {
           // steering prompts the backend just consumed: render each as a
           // user bubble followed by a fresh assistant bubble, exactly like
@@ -8080,6 +8118,7 @@
     if (isCurrentTurn()) {
       stoppedWorkTurns.delete(chat.id);
       workTurnIds.set(chat.id, agentTurn);
+      postHeldQueue(chat.id, agentTurn);
     } else {
       // the session went away (deleted/stopped) while the turn was starting:
       // stop the orphan so it doesn't run detached with no UI
@@ -9496,15 +9535,16 @@
       {#if queuedForActive.length}
         <div class="queue-strip" data-testid="queue-strip">
           {#each queuedForActive as q (q.id)}
-              <div class="queue-chip" class:from-session={!!q.from} class:expanded={queueExpanded.includes(q.id)} data-testid="queue-chip">
+              <div class="queue-chip" class:from-session={!!q.from} class:expanded={queueExpanded.includes(q.id)} data-testid="queue-chip" data-after-step={q.afterStep || undefined}>
+                {#if q.afterStep && queuedForActive.some((x) => !x.afterStep)}<span class="queue-step">next</span>{/if}
                 {#if queuedFromLabel(q.from)}<span class="queue-from" data-testid="queue-from">{queuedFromLabel(q.from)}</span>{/if}
                 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                 <span class="queue-text" title={q.msg.content.length > 60 ? (queueExpanded.includes(q.id) ? "Collapse" : "Show all") : undefined} onclick={() => { if (q.msg.content.length > 60) queueExpanded = queueExpanded.includes(q.id) ? queueExpanded.filter((x) => x !== q.id) : [...queueExpanded, q.id]; }}>{parseBgDoneMessage(q.msg.content) ? `Background command finished: ${parseBgDoneMessage(q.msg.content)?.command}` : parseMcpWakeMessage(q.msg.content) ? `MCP server active: ${parseMcpWakeMessage(q.msg.content)?.summary}` : parseWorkerDone(q.msg.content) ? `Worker report: ${parseWorkerDone(q.msg.content)?.title}` : q.msg.content || "Image"}</span>
-                <button class="queue-now" data-testid="queue-send-now" aria-label="Send this message now" title="Send now (interrupts the agent's current step)" onmousedown={(e) => e.preventDefault()} onclick={(e) => { e.stopPropagation(); sendQueuedNow(q.id); }}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+                <button class="queue-now" data-testid="queue-send-now" aria-label="Interrupt and send now" title="Interrupt now: stops the running command and sends this" onmousedown={(e) => e.preventDefault()} onclick={(e) => { e.stopPropagation(); sendQueuedNow(q.id); }}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
                 <button class="queue-x" data-testid="queue-remove" aria-label="Remove queued message" title="Remove from queue" onmousedown={(e) => e.preventDefault()} onclick={(e) => { e.stopPropagation(); unqueue(q.id); }}>×</button>
               </div>
           {/each}
-          <span class="queue-hint" data-testid="queue-hint">{queuedHint(sendingNowFor.includes(activeId ?? ""))}</span>
+          <span class="queue-hint" data-testid="queue-hint">{queuedHint(sendingNowFor.includes(activeId ?? ""), queuedForActive.every((q) => q.afterStep))}</span>
         </div>
       {/if}
       {#if busy}
@@ -10146,7 +10186,7 @@
               <button class="send" data-testid="scheduled-edit-save" aria-label="Save scheduled message" title={scheduledEditItem ? `Save changes to the message scheduled for ${formatWhen(scheduledEditItem.at, scheduleNow)}` : "Save changes to the scheduled message"} disabled={input.trim() === "" && attachImages.length === 0} onclick={saveScheduledEdit}>✓</button>
             {:else}
               <div class="send-split">
-                <button class="send" data-testid="queue-btn" aria-label="Queue message" title="Queue for the next tool call" disabled={input.trim() === "" && attachImages.length === 0} onclick={send}>↑</button>
+                <button class="send" data-testid="queue-btn" aria-label="Queue message" title={followUpNow ? "Send (the running command finishes first)" : "Queue until the agent finishes"} disabled={input.trim() === "" && attachImages.length === 0} onclick={send}>↑</button>
                 {@render scheduleCaret(input.trim() === "" && attachImages.length === 0)}
               </div>
             {/if}
@@ -10799,6 +10839,7 @@
   .queue-chip.from-session { flex-wrap: wrap; border-radius: 10px; border-style: dashed; padding: 5px 6px 5px 10px; max-width: min(560px, 100%); }
   .queue-chip.from-session .queue-text { flex: 1 1 200px; max-width: none; cursor: default; }
   .queue-chip.expanded .queue-text { white-space: pre-wrap; overflow: visible; word-break: break-word; }
+  .queue-step { flex: none; font-size: 11px; color: var(--accent); }
   .queue-from { flex-basis: 100%; font-size: 11px; color: var(--faint); }
   .queue-x { border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
   .queue-x:hover { color: var(--text); }

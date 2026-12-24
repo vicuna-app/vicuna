@@ -105,29 +105,56 @@ pub fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Interrupt for a new message: end only the commands started since
+/// `baseline`, keeping agy (and its MCP servers) alive for the next prompt.
+pub fn kill_started(pid: u32, baseline: &std::collections::HashSet<u32>) {
+    #[cfg(unix)]
+    for p in started_since(pid, &process_pairs(), baseline) {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &p.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, baseline);
+}
+
+/// agy's descendants that are neither in `baseline` nor below one that is: a
+/// helper an MCP server started belongs to that server, not to a command.
+pub fn started_since(root: u32, pairs: &[(u32, u32)], baseline: &std::collections::HashSet<u32>) -> Vec<u32> {
+    let kept: Vec<(u32, u32)> = pairs.iter().copied().filter(|(c, _)| !baseline.contains(c)).collect();
+    let mut v: Vec<u32> = descendants_of(root, &kept).into_iter().collect();
+    v.sort_unstable();
+    v
+}
+
+#[cfg(unix)]
+fn process_pairs() -> Vec<(u32, u32)> {
+    let Ok(o) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).stderr(std::process::Stdio::null()).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
 /// Every process below `pid` (children, grandchildren, …). agy runs its
 /// shell commands as its own descendants, so a command it moved to the
 /// background shows up here until it exits. Empty where `ps` is unavailable
 /// (Windows), which turns the background-command wait off.
 pub fn descendants(pid: u32) -> std::collections::HashSet<u32> {
-    let mut out = std::collections::HashSet::new();
     #[cfg(unix)]
-    {
-        let Ok(o) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).stderr(std::process::Stdio::null()).output() else {
-            return out;
-        };
-        let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|l| {
-                let mut it = l.split_whitespace();
-                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
-            })
-            .collect();
-        out = descendants_of(pid, &pairs);
-    }
+    return descendants_of(pid, &process_pairs());
     #[cfg(not(unix))]
-    let _ = pid;
-    out
+    {
+        let _ = pid;
+        std::collections::HashSet::new()
+    }
 }
 
 /// `(pid, ppid)` pairs → every descendant of `root` (pure; tested).
