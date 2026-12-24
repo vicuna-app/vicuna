@@ -28,7 +28,7 @@ pub fn is_api_path(path: &str) -> bool {
         || p == "/health"
         || p == "/events"
         || p == "/lb"
-        || ["/poll/", "/events/", "/api/", "/lb/", "/plugin-panel/"].iter().any(|pre| p.starts_with(pre))
+        || ["/poll/", "/events/", "/api/", "/lb/", "/plugin-panel/", "/media/"].iter().any(|pre| p.starts_with(pre))
 }
 
 pub fn content_type(path: &str) -> &'static str {

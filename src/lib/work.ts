@@ -7,7 +7,7 @@ import type { McpEnabledMap, McpSelection } from "./mcp";
 
 import type { ChatMsg } from "./ollama";
 import { isTauriRuntime } from "./ollama";
-import { invokeOrBridge, BridgeChannel, bridgeInvoke, bridgeAvailable, backendIsElsewhere, isRemoteServer, isServerBacked, useLocalIpc } from "./bridge";
+import { invokeOrBridge, BridgeChannel, bridgeInvoke, bridgeAvailable, backendBaseUrl, backendIsElsewhere, isRemoteServer, isServerBacked, useLocalIpc } from "./bridge";
 import type { Chat } from "./store";
 import type { OpencodeModels, WorkEngineInfo } from "./workGate";
 // pure formatters live in toolFormat.ts (node-testable; the server ports them)
@@ -71,6 +71,20 @@ export async function readWorkFile(root: string, path: string, maxBytes = 524288
 export async function readWorkImage(root: string, path: string): Promise<{ dataUrl: string; size: number }> {
   const r = await invokeCmd<{ base64: string; mime: string; size: number }>("work_read_image", { root, path });
   return { dataUrl: `data:${r.mime};base64,${r.base64}`, size: r.size };
+}
+
+/** A streaming URL for a workspace video/audio file (server route with Range
+ *  support, so playback starts and seeks without downloading the file). */
+export async function workMediaUrl(root: string, path: string): Promise<{ url: string; size: number }> {
+  const base = await backendBaseUrl();
+  if (!base) throw new Error("Playing media needs the desktop app or a Vicuna server.");
+  try {
+    const r = await invokeCmd<{ path: string; mime: string; size: number }>("work_media_link", { root, path });
+    return { url: base.replace(/\/+$/, "") + r.path, size: r.size };
+  } catch (e) {
+    if (/unknown bridge command/i.test(String(e))) throw new Error("This server runs an older Vicuna that can't stream media. Upgrade it first.");
+    throw e;
+  }
 }
 
 /** Save a workspace file from the in-app editor (desktop or bridge). */

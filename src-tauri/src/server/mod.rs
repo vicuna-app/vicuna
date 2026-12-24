@@ -30,6 +30,7 @@ pub(crate) mod lb_http;
 pub mod persist;
 pub mod turns;
 pub mod remote_lead;
+mod media;
 mod session_tools;
 mod self_upgrade;
 pub mod telegram;
@@ -615,6 +616,8 @@ async fn dispatch(
             let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(4 * 1024 * 1024);
             Ok(crate::work_read_chunk_logic(s("root")?, s("path")?, offset, length).await?)
         }
+        // a short-lived link the viewer's <video>/<audio> streams from (media.rs)
+        "work_media_link" => media::link(&s("root")?, &s("path")?),
         "work_read_image" => {
             Ok(serde_json::json!(crate::work_read_image_logic(s("root")?, s("path")?).await?))
         }
@@ -1472,6 +1475,11 @@ async fn handle_inner(st: Arc<BridgeState>, req: hyper::Request<hyper::body::Inc
     if *req.method() == Method::GET && path.starts_with("/plugin-panel/") {
         return panel_resp(&path);
     }
+    // Video/audio for the viewer: a media element can't send the token either;
+    // the random per-file link gates it (media::link).
+    if (*req.method() == Method::GET || *req.method() == Method::HEAD) && path.starts_with("/media/") {
+        return media::serve(req.method(), &path, req.headers()).await;
+    }
     // `vicuna web`: the app's own files are public; API routes below keep
     // the token check (web::is_api_path never falls back to index.html)
     if let Some(root) = &st.web {
@@ -1826,6 +1834,7 @@ pub const API_ACTIONS: &[&str] = &[
     "work_models",
     "work_read_chunk",
     "work_read_file",
+    "work_media_link",
     "work_read_image",
     "work_redo",
     "work_rename",

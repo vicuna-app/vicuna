@@ -73,6 +73,25 @@ export function isImagePath(path: string): boolean {
   return /\.(png|jpe?g|webp|gif)$/i.test(fileBase(path));
 }
 
+/** Video/audio the viewer streams (keep in sync with media_mime in
+ *  src-tauri/src/server/media.rs). Not every browser decodes all of these; the
+ *  player says so when it can't. `.ts` is TypeScript here, never video. */
+export function mediaKind(path: string): "video" | "audio" | null {
+  const name = fileBase(path);
+  if (/\.(mp4|m4v|mov|webm|mkv|ogv|3gp|avi|mpe?g|wmv|flv)$/i.test(name)) return "video";
+  if (/\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i.test(name)) return "audio";
+  return null;
+}
+
+/** Seconds as m:ss or h:mm:ss ("" when unknown). */
+export function formatDuration(s: number): string {
+  if (!Number.isFinite(s) || s < 0) return "";
+  const t = Math.round(s);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60);
+  return h ? `${h}:${pad(m)}:${pad(t % 60)}` : `${m}:${pad(t % 60)}`;
+}
+
 export function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown)$/i.test(fileBase(path));
 }
