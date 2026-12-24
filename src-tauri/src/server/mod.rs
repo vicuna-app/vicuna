@@ -31,6 +31,7 @@ pub mod persist;
 pub mod turns;
 pub mod remote_lead;
 mod media;
+mod media_low;
 mod session_tools;
 mod self_upgrade;
 pub mod telegram;
@@ -1960,6 +1961,7 @@ pub fn shutdown_state(st: &BridgeState) {
     crate::term_kill_all(&st.terms);
     crate::bg_kill_running(&st.bg);
     crate::kill_agent_shells(&st.shell);
+    media_low::shutdown();
 }
 
 /// Async graceful shutdown for `vicuna serve` / `vicuna bridge`: stops the
@@ -1971,6 +1973,7 @@ pub async fn shutdown_state_async(st: &BridgeState) {
     crate::term_kill_all(&st.terms);
     crate::bg_kill_running(&st.bg);
     crate::kill_agent_shells(&st.shell);
+    media_low::shutdown();
 }
 
 impl Bound {

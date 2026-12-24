@@ -74,13 +74,16 @@ export async function readWorkImage(root: string, path: string): Promise<{ dataU
 }
 
 /** A streaming URL for a workspace video/audio file (server route with Range
- *  support, so playback starts and seeks without downloading the file). */
-export async function workMediaUrl(root: string, path: string): Promise<{ url: string; size: number }> {
+ *  support, so playback starts and seeks without downloading the file).
+ *  `low` is a small version converted while watching (HLS, media_low.rs); null
+ *  when the server has no ffmpeg or the file has no picture. */
+export async function workMediaUrl(root: string, path: string): Promise<{ url: string; low: string | null; size: number }> {
   const base = await backendBaseUrl();
   if (!base) throw new Error("Playing media needs the desktop app or a Vicuna server.");
   try {
-    const r = await invokeCmd<{ path: string; mime: string; size: number }>("work_media_link", { root, path });
-    return { url: base.replace(/\/+$/, "") + r.path, size: r.size };
+    const r = await invokeCmd<{ path: string; mime: string; size: number; low?: string | null }>("work_media_link", { root, path });
+    const at = (p: string) => base.replace(/\/+$/, "") + p;
+    return { url: at(r.path), low: r.low ? at(r.low) : null, size: r.size };
   } catch (e) {
     if (/unknown bridge command/i.test(String(e))) throw new Error("This server runs an older Vicuna that can't stream media. Upgrade it first.");
     throw e;
