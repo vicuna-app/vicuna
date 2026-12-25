@@ -145,11 +145,42 @@
   let mediaSize = $state(0);
   let mediaInfo = $state<{ w: number; h: number; duration: number } | null>(null);
 
+  // Low quality: a small version the server converts while it's watched, for
+  // slow links and for formats this browser can't play. Off for every file
+  // until picked, because it costs the server CPU/GPU time.
+  let mediaLow = $state<string | null>(null);
+  let lowOn = $state(false);
+  let resume = { at: 0, play: false };
+  const mediaSrc = $derived(lowOn && mediaLow ? mediaLow : mediaUrl);
+
+  /** Switch quality, carrying on from the same moment. */
+  function setLow(on: boolean) {
+    const v = shell?.querySelector<HTMLVideoElement>(".ed-media video");
+    // (not loaded yet: keep the moment an earlier switch asked for)
+    if (v && v.readyState > 0) resume = { at: v.currentTime, play: !v.paused };
+    lowOn = on;
+    // after an error the link may be dead too (server restarted): get a new one
+    if (loadError) void load();
+  }
+
+  function onMediaReady(e: Event) {
+    const v = e.currentTarget as HTMLVideoElement;
+    mediaInfo = { w: v.videoWidth, h: v.videoHeight, duration: v.duration };
+    if (resume.at > 0) v.currentTime = resume.at;
+    if (resume.play) void v.play().catch(() => {});
+    resume = { at: 0, play: false };
+  }
+
   function onMediaError(e: Event) {
-    const code = (e.currentTarget as HTMLMediaElement).error?.code;
+    mediaFailed((e.currentTarget as HTMLMediaElement).error?.code);
+  }
+
+  function mediaFailed(code?: number) {
     const ext = fileBase(path).split(".").pop()?.toUpperCase() ?? "";
     mediaUrl = null;
-    loadError = code === MediaError.MEDIA_ERR_NETWORK
+    loadError = lowOn
+      ? "The server couldn't convert this video, or it can't be reached."
+      : code === MediaError.MEDIA_ERR_NETWORK
       ? "The connection dropped while playing this file."
       : `Couldn't play this ${ext} file. The format may not be supported here, or the server can't be reached.`;
     shell?.focus();
@@ -157,10 +188,28 @@
 
   /** Stop buffering as soon as the player goes away (a detached media element
    *  can keep downloading until it's garbage collected). */
-  function player(el: HTMLMediaElement) {
+  function player(el: HTMLMediaElement, src: string) {
+    let hls: { destroy(): void } | null = null;
+    let gone = false;
+    if (!lowOn || el.canPlayType("application/vnd.apple.mpegurl")) {
+      el.src = src;
+    } else {
+      // no built-in HLS (Firefox, older Chromium)
+      void import("hls.js/light").then(({ default: Hls }) => {
+        if (gone) return;
+        if (!Hls.isSupported()) return mediaFailed();
+        const h = new Hls({ startPosition: resume.at || -1, maxBufferLength: 24, maxMaxBufferLength: 40 });
+        hls = h;
+        h.on(Hls.Events.ERROR, (_e, d) => { if (d.fatal && !gone) mediaFailed(); });
+        h.loadSource(src);
+        h.attachMedia(el);
+      }, () => { if (!gone) mediaFailed(); });
+    }
     el.focus();
     return {
       destroy() {
+        gone = true;
+        hls?.destroy();
         el.pause();
         el.removeAttribute("src");
         el.load();
@@ -280,6 +329,8 @@
       try {
         const m = await workMediaUrl(root, path);
         mediaUrl = m.url;
+        mediaLow = m.low;
+        if (!m.low) lowOn = false;
         mediaSize = m.size;
       } catch (e) {
         loadError = `Couldn't open: ${errText(e)}`;
@@ -463,6 +514,21 @@
           >{previewOn ? "Edit" : "Preview"}</button>
         {/if}
       {/if}
+      {#if media === "video" && !loading}
+        <button
+          class="ed-toggle"
+          class:on={lowOn}
+          data-testid="editor-low-toggle"
+          aria-pressed={lowOn}
+          disabled={!mediaLow}
+          title={!mediaLow
+            ? "Low quality needs ffmpeg on the computer that has this file"
+            : lowOn
+              ? "Back to the original video"
+              : "Slow connection? Play a smaller version, converted while you watch (uses the server's CPU or GPU)"}
+          onclick={() => setLow(!lowOn)}
+        >Low quality</button>
+      {/if}
       {#if !isViewer}
         <div class="ed-font" role="group" aria-label="Font size">
           <button class="ed-fbtn" data-testid="editor-font-dec" title="Smaller text" disabled={fontSize <= EDITOR_FONT_MIN} aria-label="Smaller text" onclick={() => setFont(fontSize - 1)}>−</button>
@@ -512,6 +578,7 @@
         <div class="ed-msg" data-testid="editor-load-error">
           <p>{loadError}</p>
           {#if media}<button class="ed-btn ghost" data-testid="editor-media-retry" onclick={() => void load()}>Try again</button>{/if}
+          {#if media === "video" && mediaLow && !lowOn}<button class="ed-btn" data-testid="editor-try-low" onclick={() => setLow(true)}>Play in low quality</button>{/if}
           {#if onopenexternal}<button class="ed-btn" onclick={() => onopenexternal?.(path)}>Open in default app</button>{/if}
         </div>
       {/if}
@@ -520,14 +587,15 @@
           <img src={imgUrl} alt={fileBase(path)} onload={(e) => { const i = e.currentTarget as HTMLImageElement; imgDims = { w: i.naturalWidth, h: i.naturalHeight }; }} />
         </div>
       {/if}
-      {#if media && mediaUrl && !loadError}
+      {#if media && mediaSrc && mediaUrl && !loadError}
         <div class="ed-media" data-testid="editor-media">
           {#if media === "video"}
-            <!-- svelte-ignore a11y_media_has_caption -->
-            <video use:player src={mediaUrl} controls playsinline preload="metadata" onerror={onMediaError}
-              onloadedmetadata={(e) => { const v = e.currentTarget as HTMLVideoElement; mediaInfo = { w: v.videoWidth, h: v.videoHeight, duration: v.duration }; }}></video>
+            {#key mediaSrc}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video use:player={mediaSrc} controls playsinline preload="metadata" onerror={onMediaError} onloadedmetadata={onMediaReady}></video>
+            {/key}
           {:else}
-            <audio use:player src={mediaUrl} controls preload="metadata" onerror={onMediaError}
+            <audio use:player={mediaSrc} controls preload="metadata" onerror={onMediaError}
               onloadedmetadata={(e) => { mediaInfo = { w: 0, h: 0, duration: (e.currentTarget as HTMLAudioElement).duration }; }}></audio>
           {/if}
         </div>
@@ -549,7 +617,7 @@
       <div class="ed-foot" data-testid="editor-media-info">
         {#if mediaInfo && mediaInfo.w > 0}<span>{mediaInfo.w} × {mediaInfo.h}</span>{/if}
         {#if mediaInfo && formatDuration(mediaInfo.duration)}<span>{formatDuration(mediaInfo.duration)}</span>{/if}
-        <span>{formatSize(mediaSize)}</span>
+        <span>{formatSize(mediaSize)}{lowOn ? " original" : ""}</span>
         {#if media === "video" && mediaInfo && mediaInfo.w === 0}<span>Sound only: this video's picture format isn't supported here.</span>{/if}
       </div>
     {:else if !loading && !loadError}
@@ -611,6 +679,7 @@
     appearance: none; font: inherit; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 8px; cursor: pointer;
     border: 1px solid var(--border-2); background: transparent; color: var(--muted);
   }
+  .ed-toggle:disabled { opacity: 0.5; cursor: default; }
   .ed-toggle:hover { background: var(--hover); color: var(--text); }
   .ed-toggle.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent); color: var(--text); }
   /* Vim status panel (mode / pending keys / ex prompt) */

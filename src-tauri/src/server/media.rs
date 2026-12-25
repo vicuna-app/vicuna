@@ -77,7 +77,12 @@ pub fn link(root: &str, path: &str) -> Result<serde_json::Value, String> {
         map.remove(&oldest);
     }
     map.insert(token.clone(), Link { path: full, mime, used: Instant::now() });
-    Ok(serde_json::json!({ "path": format!("/media/{token}/file.{ext}"), "mime": mime, "size": meta.len() }))
+    // the small version for slow links (null: not a video, or no ffmpeg here)
+    let low = (mime.starts_with("video/") && super::media_low::available()).then(|| format!("/media/{token}/low/index.m3u8"));
+    if low.is_some() {
+        super::media_low::warm_up();
+    }
+    Ok(serde_json::json!({ "path": format!("/media/{token}/file.{ext}"), "mime": mime, "size": meta.len(), "low": low }))
 }
 
 fn lookup(url_path: &str) -> Option<(PathBuf, &'static str)> {
@@ -90,6 +95,11 @@ fn lookup(url_path: &str) -> Option<(PathBuf, &'static str)> {
     let l = map.get_mut(token)?;
     l.used = Instant::now();
     Some((l.path.clone(), l.mime))
+}
+
+/// Does this token still stand for a file?
+pub fn is_live(token: &str) -> bool {
+    links().lock().unwrap_or_else(|e| e.into_inner()).get(token).is_some_and(|l| l.used.elapsed() < IDLE)
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,9 +148,12 @@ fn plain(status: u16, msg: &'static str) -> Response<BoxBody> {
         .unwrap()
 }
 
-/// GET/HEAD `/media/<token>/file.<ext>`.
+/// GET/HEAD `/media/<token>/file.<ext>`, or `/media/<token>/low/…` (media_low.rs).
 pub async fn serve(method: &Method, url_path: &str, headers: &hyper::HeaderMap) -> Response<BoxBody> {
     let Some((path, mime)) = lookup(url_path) else { return plain(404, "not found") };
+    if let Some((token, name)) = url_path.strip_prefix("/media/").and_then(|p| p.split_once("/low/")) {
+        return if *method == Method::GET { super::media_low::serve(token, &path, name).await } else { plain(405, "GET only") };
+    }
     let Ok(mut file) = tokio::fs::File::open(&path).await else { return plain(404, "not found") };
     let size = match file.metadata().await {
         Ok(m) if m.is_file() => m.len(),
