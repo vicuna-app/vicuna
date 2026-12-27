@@ -14,9 +14,10 @@ export function upwardScrollInput(deltaY: number, scrollTop: number): boolean {
 export function followAfterScroll(
   pinned: boolean,
   { scrollTop, scrollHeight, clientHeight }: ScrollMetrics,
-  draggingScrollbar = false
+  draggingScrollbar = false,
+  selectingText = false
 ): boolean {
-  if (draggingScrollbar) return false;
+  if (draggingScrollbar || selectingText) return false;
   // Keep following through layout/focus resets, even when the height did not
   // shrink. A paused reader resumes only at the bottom, not merely near it.
   return pinned || scrollHeight - clientHeight - scrollTop <= 2;

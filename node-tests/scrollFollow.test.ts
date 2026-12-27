@@ -10,6 +10,16 @@ import {
   upwardScrollInput
 } from "../src/lib/scrollFollow.ts";
 
+test("selection pauses follow through a stream update until the reader returns to the bottom", () => {
+  const viewport = { scrollTop: 600, scrollHeight: 1000, clientHeight: 400 };
+  const pinned = followAfterScroll(true, viewport, false, true);
+  assert.equal(pinned, false);
+  viewport.scrollHeight += 150;
+  assert.equal(followAfterScroll(pinned, viewport), false);
+  viewport.scrollTop += 150;
+  assert.equal(followAfterScroll(pinned, viewport), true);
+});
+
 type FakeRow = {
   msgIndex: number;
   /** content-space Y offset from the top of the scroller's content */
