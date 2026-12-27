@@ -726,7 +726,7 @@
     // WebKit may reset scrollTop during a streamed {@html} replacement,
     // focus loss, or layout correction. A scroll event alone is NOT proof
     // the reader scrolled up. Only the input handlers above may unpin.
-    isPinned = followAfterScroll(isPinned, messagesEl, draggingScrollbar);
+    isPinned = followAfterScroll(isPinned, messagesEl, draggingScrollbar, hasMessageSelection());
     if (isPinned) scrollBottom();
     maybeLoadEarlier();
     showFloatingDate();
@@ -875,9 +875,8 @@
   function holdReaderPlace() {
     if (!messagesEl) return false;
     openDetailsSnapshot = captureOpenToolDetails(messagesEl);
-    // a pinned view is owned by scrollBottom(); a gesture or a selection during
-    // the stream clears the anchor so the reader is never fought
-    if (isPinned || draggingScrollbar || hasMessageSelection()) {
+    if (hasMessageSelection()) isPinned = false;
+    if (isPinned || draggingScrollbar) {
       viewAnchor = null;
       return openDetailsSnapshot.length > 0;
     }
@@ -906,7 +905,7 @@
       return;
     }
     if (details.length > 0) restoreOpenToolDetails(messagesEl, details);
-    if (!anchor || isPinned || draggingScrollbar || hasMessageSelection()) {
+    if (!anchor || isPinned || draggingScrollbar) {
       scrollRestoring = false;
       return;
     }
