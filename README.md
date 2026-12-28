@@ -35,6 +35,15 @@ Recorded **December 27, 2026** from the checksum-verified Linux x86-64 server ar
 
 The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`. Orca loads its application code separately, so **full unpacked package** is the better comparison for disk space. It sums all regular files in each archive, including bundled runtimes and assets. Each column uses its own scale.
 
+### Idle server memory
+
+| Server | Idle RAM |
+| --- | ---: |
+| **Vicuna 0.1.12** (`vicuna serve`) | **13.4 MiB** |
+| **Omnigent 0.27.0** (`omnigent server`) | 238.4 MiB |
+
+Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server ran alone with an empty database and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) about 30 seconds after startup, with the web page served but no sessions open. Coding agents and browser engines use additional memory in both apps and are not included.
+
 ### Add tools without editing source or MCP config files
 
 In **Settings → Plugins → Explore**, install [Remotion Studio](https://github.com/vicuna-app/vicuna-plugin-remotion) to preview and render videos or [Excalidraw Canvas](https://github.com/vicuna-app/vicuna-plugin-excalidraw) to draw and export diagrams. Approve the bundled runtime, then enable the plugin in your Work session’s MCP menu. Both include the server and its launch settings, so you don’t need to install Node.js or enter an MCP command.
