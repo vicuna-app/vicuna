@@ -795,6 +795,9 @@ async fn run_process(
                     if resume.is_some() && !got_output {
                         break Err(RunError::ResumeMissing(format!("pi could not resume the session: {tail}")));
                     }
+                    if let Some(why) = crate::engine_exit::reason("pi", &mut child).await {
+                        break Err(RunError::Fatal(why));
+                    }
                     break Err(RunError::Fatal(acp::friendly_prompt_error(Engine::Pi,
                         if tail.is_empty() { "pi exited unexpectedly".to_string() } else { format!("pi exited unexpectedly:\n{tail}") })));
                 };

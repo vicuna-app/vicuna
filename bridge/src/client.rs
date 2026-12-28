@@ -448,6 +448,7 @@ impl Renderer {
                 }
             }
             "displaynote" => self.line(&self.st.dim(&format!("· {}", clip(&text("text"), 300)))),
+            "turnnote" => self.line(&self.st.dim(text("text").trim().trim_start_matches("> "))),
             "contextcompacted" => self.line(&self.st.dim(&format!("· context compacted: {}", clip(&text("note"), 200)))),
             "bgcompleted" => self.line(&self.st.dim(&format!("· background job {} finished: {}", text("job_id"), clip(&text("command"), 80)))),
             "queuedrained" => {

@@ -72,6 +72,9 @@ pub enum WorkAgentEvent {
     },
     Done { stopped: bool },
     Error { message: String },
+    /// A note about the turn itself (the engine died, …): ends an open tool
+    /// card first, so it reads as part of the reply and not as tool output.
+    TurnNote { text: String },
 }
 
 /// Best-effort event send: when the webview is gone (e.g. refresh mid-turn)
@@ -153,6 +156,9 @@ pub struct TurnState {
     /// the backend loop for this turn has returned (turns stay in the map
     /// after finishing, so presence alone says nothing about liveness)
     pub done: AtomicBool,
+    /// the engine process died mid-turn (killed, crashed), as opposed to an
+    /// error it reported: `acp::run_turn` may resume once
+    pub engine_died: AtomicBool,
     /// agent questions (vicuna-mcp `ask_user`) whose card is still up but no
     /// tool call is waiting on right now: the engine gave up on the call, or
     /// it returned a "still waiting" poll (see `ask_poll_secs`). A repeat call
@@ -236,6 +242,7 @@ impl TurnState {
             lead: AtomicBool::new(false),
             report_hops: AtomicU32::new(0),
             done: AtomicBool::new(false),
+            engine_died: AtomicBool::new(false),
             ask_parked: Mutex::new(Vec::new()),
             ask_poll_secs: AtomicU64::new(0),
             skills_enabled: Default::default(),

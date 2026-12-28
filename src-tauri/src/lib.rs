@@ -22,6 +22,7 @@ pub mod browser;
 pub mod mcp;
 pub mod opencode;
 pub mod exe_resolve;
+pub mod engine_exit;
 pub mod claude;
 pub mod claude_cli;
 pub mod codex;

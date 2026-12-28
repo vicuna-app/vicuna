@@ -127,7 +127,7 @@ pub fn work_reply_model(reported: Option<&str>, picked: Option<&str>, engine: &s
 pub fn is_content_event(kind: &str) -> bool {
     matches!(
         kind,
-        "token" | "think" | "model" | "roundstart" | "roundend" | "displaynote" | "queuedrained" | "toolstart" | "toolend"
+        "token" | "think" | "model" | "roundstart" | "roundend" | "displaynote" | "turnnote" | "queuedrained" | "toolstart" | "toolend"
             | "bgcompleted" | "contextcompacted" | "status"
             | "queued" | "queueremoved" | "queuedafterstep"
     )
@@ -283,6 +283,12 @@ impl Recorder {
             "displaynote" => {
                 let in_card = self.pending_head.as_ref().is_some_and(|(n, _, _)| n != "ask" && n != "say");
                 self.append(&display_note(&text("text"), in_card));
+            }
+            "turnnote" => {
+                if self.pending_head.take().is_some_and(|(n, _, _)| n != "ask" && n != "say") {
+                    self.append(&tool_call_tail("(interrupted)"));
+                }
+                self.append(&text("text"));
             }
             "assistantimage" => {
                 let url = text("data_url");
@@ -731,6 +737,21 @@ mod tests {
 
     /// Replays the events through the recorder exactly like ChatApp's
     /// handleEvent; the expected strings are what the window writes.
+    #[test]
+    fn turn_note_closes_the_interrupted_card_and_stays_in_the_reply() {
+        let mut r = Recorder::new("c1", vec![json!({"role": "user", "content": "x"}), assistant_placeholder("codex")], 1, None, "codex");
+        let start = r#"{"type":"toolstart","name":"exec","args":{"command":"sleep 9"}}"#;
+        r.apply(&serde_json::from_str(start).unwrap(), start);
+        let note = json!({"type": "turnnote", "text": crate::engine_exit::note("Codex was killed")});
+        r.apply(&note, "");
+        r.apply(&note, "");
+        let c = r.messages[1]["content"].as_str().unwrap();
+        let note = crate::engine_exit::note("Codex was killed");
+        assert!(c.ends_with(&format!("{}{note}{note}", tool_call_tail("(interrupted)"))), "{c}");
+        assert_eq!(c.matches("</details>").count(), 1);
+        assert!(is_content_event("turnnote"));
+    }
+
     #[test]
     fn recorder_matches_frontend_format() {
         let msgs = vec![json!({"role": "user", "content": "list files"}), assistant_placeholder("opencode")];

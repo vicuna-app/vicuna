@@ -671,6 +671,9 @@ async fn run_process(
                         break Err(RunError::ResumeMissing(format!("claude could not resume the session: {tail}")));
                     }
                     if writer.is_none() { break Ok(()); }
+                    if let Some(why) = crate::engine_exit::reason("Claude Code", &mut child).await {
+                        break Err(RunError::Fatal(why));
+                    }
                     break Err(RunError::Fatal(acp::friendly_prompt_error(engine,
                         if tail.is_empty() { "claude exited unexpectedly".to_string() } else { format!("claude exited unexpectedly:\n{tail}") })));
                 };
