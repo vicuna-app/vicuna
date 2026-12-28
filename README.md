@@ -33,6 +33,30 @@ https://github.com/user-attachments/assets/9256a3a3-46de-4da6-9f33-43a63d70c2b6
 - **Optional Chat mode.** Chat with local Ollama models or use OpenRouter alongside your Work sessions.
 - **Session controls.** Steer active Work turns with queued prompts, fork conversations, and share links that reopen sessions in Vicuna.
 
+### Desktop download sizes
+
+![Desktop download sizes in MiB, in order Vicuna, Orca, T3 Code. Apple silicon: 36.9, 325.9, 236.7. Intel Mac: 36.9, 335.2, 233.3. Windows x64: 13.5, 263.3, 415.7. Linux x86-64: 96.6, 339.8, 255.6.](docs/assets/desktop-footprint.png)
+
+Recorded **December 27, 2026** using the desktop download sizes published for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). Vicuna’s **36.9 MiB universal DMG** supports both Apple silicon and Intel Macs. Orca and T3 Code publish separate downloads for each architecture. These are download sizes, not installed disk usage. [Edit the Excalidraw chart](docs/assets/desktop-footprint.excalidraw).
+
+### Headless server sizes
+
+![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4.](docs/assets/server-footprint.png)
+
+Recorded **December 27, 2026** from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). [Edit the Excalidraw chart](docs/assets/server-footprint.excalidraw).
+
+The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`. Orca loads its application code separately, so **full unpacked package** is the better comparison for disk space. It sums all regular files in each archive, including bundled runtimes and assets. Each column uses its own scale.
+
+### Add tools without editing source or MCP config files
+
+In **Settings → Plugins → Explore**, install [Remotion Studio](https://github.com/vicuna-app/vicuna-plugin-remotion) to preview and render videos or [Excalidraw Canvas](https://github.com/vicuna-app/vicuna-plugin-excalidraw) to draw and export diagrams. Approve the bundled runtime, then enable the plugin in your Work session’s MCP menu. Both include the server and its launch settings, so you don’t need to install Node.js or enter an MCP command.
+
+| App | How you add tools | What else you can add |
+| --- | --- | --- |
+| **Vicuna** | Install a bundled MCP plugin from [Explore](https://github.com/vicuna-app/vicuna-plugins) and enable it per session. | Side panels, themes, messaging bridges and coding agents. |
+| **Orca** | Choose a server from the [MCP catalog](https://orca.dev/docs/agents/mcp-servers) and sign in if required. Share it across agents on that host. | A separate [plugin catalog](https://orca.dev/docs/plugins/overview) includes themes, editors and task panels. |
+| **T3 Code** | Add a server in [Settings → Tools](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md) or ask an agent to set it up. | Compatible [MCP Apps](https://github.com/pingdotgg/t3code/blob/main/docs/user/html-renders.md) display interactive tools inline in chat. |
+
 ## Features
 
 <table>
