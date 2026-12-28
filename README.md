@@ -21,17 +21,35 @@ https://github.com/user-attachments/assets/9256a3a3-46de-4da6-9f33-43a63d70c2b6
 
 ## Why Vicuna
 
-- **Lightweight Rust server.** `vicuna serve` (backend + bundled web UI) idles at roughly 10–25 MB of RAM, leaving almost all of your VPS memory for the coding agent CLIs themselves.
-- **Bring your own coding agents.** Use the CLIs and accounts you already have. Pick a harness and model for each session.
-- **Delegate in parallel.** Have a Lead session assign work across harnesses, account for available quota, and collect the results.
-- **Review work where it happens.** Inspect diffs, stage hunks, edit files, and share browser tabs with your agent in the same workspace.
-- **Keep working away from your desk.** Host sessions on your own server and reply from your phone while agents keep running.
-- **Headless server.** Run `vicuna serve --tailscale` on a workstation or VPS. Install it as a systemd or launchd service and switch between connected servers from the sidebar.
-- **Scheduled work.** Schedule prompts to run later, and let agents set wake-ups to follow up on long builds or CI runs.
-- **No-workspace scratch mode.** Start a Work session without choosing a project folder. Vicuna provides a temporary scratch folder when the harness needs one.
-- **Cross-host session search.** Press Cmd+P (Ctrl+P on Windows and Linux) to find sessions on your computer and connected servers.
-- **Optional Chat mode.** Chat with local Ollama models or use OpenRouter alongside your Work sessions.
-- **Session controls.** Steer active Work turns with queued prompts, fork conversations, and share links that reopen sessions in Vicuna.
+### Desktop download sizes
+
+![Desktop download sizes in MiB, in order Vicuna, Orca, T3 Code, Omnigent. Apple silicon: 36.9, 325.9, 236.7, 122.2. Intel Mac: 36.9, 335.2, 233.3, 129.1. Windows x64: 13.5, 263.3, 415.7, 112.5. Linux x86-64: 96.6, 339.8, 255.6, 126.6.](docs/assets/desktop-footprint.png)
+
+Recorded **December 27–28, 2026** using the desktop download sizes published for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324), [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18) and [Omnigent 0.26.0](https://omnigent.ai/quickstart/install#install-the-desktop-app), its latest desktop build. Vicuna’s **36.9 MiB universal DMG** supports both Apple silicon and Intel Macs. Orca, T3 Code and Omnigent publish separate downloads for each architecture. Omnigent’s desktop app connects to an Omnigent server, which is installed separately and not included in its bars. These are download sizes, not installed disk usage.
+
+### Headless server sizes
+
+![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4, Omnigent 29.6 (Python runtime) and 637.5.](docs/assets/server-footprint.png)
+
+Recorded **December 27–28, 2026**. Vicuna, Orca and T3 Code were measured from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/) ships as a Python package, so its package figure adds the unpacked size of its wheel and the 94 packages it depends on (543.6 MiB) to the [Python 3.12.16 build](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026) that `uv` downloads when Python 3.12 isn’t already installed (93.9 MiB). Optional extras are left out.
+
+The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`, plus the `python3.12` executable that runs Omnigent. Orca and Omnigent load their application code separately, so **full unpacked package** is the better comparison for disk space. For the three archives, it sums all regular files, including bundled runtimes and assets. Each column uses its own scale.
+
+### Idle server memory
+
+![Idle server memory on Linux x86-64 in MiB: Vicuna 11.4, Orca 356.8, T3 Code 287.1, Omnigent 235.8.](docs/assets/memory-footprint.png)
+
+Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324), [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server (`vicuna serve`, `orca serve`, `t3 serve` and `omnigent server`) started with an empty profile and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) across all of the server’s processes after five idle minutes, because Orca uses more memory (about 570 MiB) for the first minute or two. No clients were connected and no sessions were open. Vicuna rises to about 14 MiB after serving its whole web app once. Coding agents and browser engines use additional memory and are not included.
+
+### Add tools without editing source or MCP config files
+
+In **Settings → Plugins → Explore**, install [Remotion Studio](https://github.com/vicuna-app/vicuna-plugin-remotion) to preview and render videos or [Excalidraw Canvas](https://github.com/vicuna-app/vicuna-plugin-excalidraw) to draw and export diagrams. Approve the bundled runtime, then enable the plugin in your Work session’s MCP menu. Both include the server and its launch settings, so you don’t need to install Node.js or enter an MCP command.
+
+| App | How you add tools | What else you can add |
+| --- | --- | --- |
+| **Vicuna** | Install a bundled MCP plugin from [Explore](https://github.com/vicuna-app/vicuna-plugins) and enable it per session. | Side panels, themes, messaging bridges and coding agents. |
+| **Orca** | Choose a server from the [MCP catalog](https://orca.dev/docs/agents/mcp-servers) and sign in if required. Share it across agents on that host. | A separate [plugin catalog](https://orca.dev/docs/plugins/overview) includes themes, editors and task panels. |
+| **T3 Code** | Add a server in [Settings → Tools](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md) or ask an agent to set it up. | Compatible [MCP Apps](https://github.com/pingdotgg/t3code/blob/main/docs/user/html-renders.md) display interactive tools inline in chat. |
 
 ## Features
 
