@@ -21,18 +21,6 @@ https://github.com/user-attachments/assets/9256a3a3-46de-4da6-9f33-43a63d70c2b6
 
 ## Why Vicuna
 
-- **Lightweight Rust server.** `vicuna serve` (backend + bundled web UI) idles at roughly 10–25 MB of RAM, leaving almost all of your VPS memory for the coding agent CLIs themselves.
-- **Bring your own coding agents.** Use the CLIs and accounts you already have. Pick a harness and model for each session.
-- **Delegate in parallel.** Have a Lead session assign work across harnesses, account for available quota, and collect the results.
-- **Review work where it happens.** Inspect diffs, stage hunks, edit files, and share browser tabs with your agent in the same workspace.
-- **Keep working away from your desk.** Host sessions on your own server and reply from your phone while agents keep running.
-- **Headless server.** Run `vicuna serve --tailscale` on a workstation or VPS. Install it as a systemd or launchd service and switch between connected servers from the sidebar.
-- **Scheduled work.** Schedule prompts to run later, and let agents set wake-ups to follow up on long builds or CI runs.
-- **No-workspace scratch mode.** Start a Work session without choosing a project folder. Vicuna provides a temporary scratch folder when the harness needs one.
-- **Cross-host session search.** Press Cmd+P (Ctrl+P on Windows and Linux) to find sessions on your computer and connected servers.
-- **Optional Chat mode.** Chat with local Ollama models or use OpenRouter alongside your Work sessions.
-- **Session controls.** Steer active Work turns with queued prompts, fork conversations, and share links that reopen sessions in Vicuna.
-
 ### Desktop download sizes
 
 ![Desktop download sizes in MiB, in order Vicuna, Orca, T3 Code. Apple silicon: 36.9, 325.9, 236.7. Intel Mac: 36.9, 335.2, 233.3. Windows x64: 13.5, 263.3, 415.7. Linux x86-64: 96.6, 339.8, 255.6.](docs/assets/desktop-footprint.png)
