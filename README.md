@@ -29,11 +29,11 @@ Recorded **December 27–28, 2026** using the desktop download sizes published f
 
 ### Headless server sizes
 
-![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4, Omnigent not applicable and 543.6.](docs/assets/server-footprint.png)
+![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4, Omnigent 29.6 (Python runtime) and 637.5.](docs/assets/server-footprint.png)
 
-Recorded **December 27–28, 2026**. Vicuna, Orca and T3 Code were measured from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/) ships as a Python package, so its figure is the unpacked size of its wheel plus the 94 packages it depends on, for Python 3.12. It leaves out Python itself and optional extras.
+Recorded **December 27–28, 2026**. Vicuna, Orca and T3 Code were measured from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/) ships as a Python package, so its package figure adds the unpacked size of its wheel and the 94 packages it depends on (543.6 MiB) to the [Python 3.12.16 build](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026) that `uv` downloads when Python 3.12 isn’t already installed (93.9 MiB). Optional extras are left out.
 
-The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`; Omnigent has no single executable. Orca loads its application code separately, so **full unpacked package** is the better comparison for disk space. For the three archives, it sums all regular files, including bundled runtimes and assets. Each column uses its own scale.
+The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`, plus the `python3.12` executable that runs Omnigent. Orca and Omnigent load their application code separately, so **full unpacked package** is the better comparison for disk space. For the three archives, it sums all regular files, including bundled runtimes and assets. Each column uses its own scale.
 
 ### Idle server memory
 
