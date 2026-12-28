@@ -37,9 +37,9 @@ The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`; 
 
 ### Idle server memory
 
-![Idle server memory on Linux x86-64 in MiB: Vicuna 13.4, Omnigent 238.4.](docs/assets/memory-footprint.png)
+![Idle server memory on Linux x86-64 in MiB: Vicuna 11.4, Orca 356.8, T3 Code 287.1, Omnigent 235.8.](docs/assets/memory-footprint.png)
 
-Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server (`vicuna serve` and `omnigent server`) ran alone with an empty database and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) about 30 seconds after startup, with the web page served but no sessions open. Coding agents and browser engines use additional memory in both apps and are not included.
+Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324), [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server (`vicuna serve`, `orca serve`, `t3 serve` and `omnigent server`) started with an empty profile and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) across all of the server’s processes after five idle minutes, because Orca uses more memory (about 570 MiB) for the first minute or two. No clients were connected and no sessions were open. Vicuna rises to about 14 MiB after serving its whole web app once. Coding agents and browser engines use additional memory and are not included.
 
 ### Add tools without editing source or MCP config files
 
