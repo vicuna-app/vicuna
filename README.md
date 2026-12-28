@@ -37,12 +37,9 @@ The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`. 
 
 ### Idle server memory
 
-| Server | Idle RAM |
-| --- | ---: |
-| **Vicuna 0.1.12** (`vicuna serve`) | **13.4 MiB** |
-| **Omnigent 0.27.0** (`omnigent server`) | 238.4 MiB |
+![Idle server memory on Linux x86-64 in MiB: Vicuna 13.4, Omnigent 238.4.](docs/assets/memory-footprint.png)
 
-Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server ran alone with an empty database and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) about 30 seconds after startup, with the web page served but no sessions open. Coding agents and browser engines use additional memory in both apps and are not included.
+Recorded **December 28, 2026** on Linux x86-64 (Steam Deck) with [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12) and [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/). Each server (`vicuna serve` and `omnigent server`) ran alone with an empty database and default settings. Figures are the median of three fresh starts, measured as proportional set size (PSS) about 30 seconds after startup, with the web page served but no sessions open. Coding agents and browser engines use additional memory in both apps and are not included.
 
 ### Add tools without editing source or MCP config files
 
