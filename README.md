@@ -23,17 +23,17 @@ https://github.com/user-attachments/assets/9256a3a3-46de-4da6-9f33-43a63d70c2b6
 
 ### Desktop download sizes
 
-![Desktop download sizes in MiB, in order Vicuna, Orca, T3 Code. Apple silicon: 36.9, 325.9, 236.7. Intel Mac: 36.9, 335.2, 233.3. Windows x64: 13.5, 263.3, 415.7. Linux x86-64: 96.6, 339.8, 255.6.](docs/assets/desktop-footprint.png)
+![Desktop download sizes in MiB, in order Vicuna, Orca, T3 Code, Omnigent. Apple silicon: 36.9, 325.9, 236.7, 122.2. Intel Mac: 36.9, 335.2, 233.3, 129.1. Windows x64: 13.5, 263.3, 415.7, 112.5. Linux x86-64: 96.6, 339.8, 255.6, 126.6.](docs/assets/desktop-footprint.png)
 
-Recorded **December 27, 2026** using the desktop download sizes published for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). Vicuna’s **36.9 MiB universal DMG** supports both Apple silicon and Intel Macs. Orca and T3 Code publish separate downloads for each architecture. These are download sizes, not installed disk usage.
+Recorded **December 27–28, 2026** using the desktop download sizes published for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324), [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18) and [Omnigent 0.26.0](https://omnigent.ai/quickstart/install#install-the-desktop-app), its latest desktop build. Vicuna’s **36.9 MiB universal DMG** supports both Apple silicon and Intel Macs. Orca, T3 Code and Omnigent publish separate downloads for each architecture. Omnigent’s desktop app connects to an Omnigent server, which is installed separately and not included in its bars. These are download sizes, not installed disk usage.
 
 ### Headless server sizes
 
-![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4.](docs/assets/server-footprint.png)
+![Linux x86-64 executable and unpacked package sizes in MiB: Vicuna 32.5 and 63.7, Orca 121.0 and 188.7, T3 Code 165.1 and 507.4, Omnigent not applicable and 543.6.](docs/assets/server-footprint.png)
 
-Recorded **December 27, 2026** from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18).
+Recorded **December 27–28, 2026**. Vicuna, Orca and T3 Code were measured from the checksum-verified Linux x86-64 server archives for [Vicuna 0.1.12](https://github.com/vicuna-app/vicuna/releases/tag/v0.1.12), [Orca 1.4.324](https://github.com/stablyai/orca/releases/tag/v1.4.324) and [T3 Code 0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). [Omnigent 0.27.0](https://pypi.org/project/omnigent/0.27.0/) ships as a Python package, so its figure is the unpacked size of its wheel plus the 94 packages it depends on, for Python 3.12. It leaves out Python itself and optional extras.
 
-The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`. Orca loads its application code separately, so **full unpacked package** is the better comparison for disk space. It sums all regular files in each archive, including bundled runtimes and assets. Each column uses its own scale.
+The left column measures `vicuna`, Orca’s bundled `node` executable and `t3`; Omnigent has no single executable. Orca loads its application code separately, so **full unpacked package** is the better comparison for disk space. For the three archives, it sums all regular files, including bundled runtimes and assets. Each column uses its own scale.
 
 ### Idle server memory
 
