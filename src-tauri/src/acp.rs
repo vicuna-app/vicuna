@@ -848,6 +848,9 @@ impl AcpClient {
     }
 
     fn dead_error(&self) -> String {
+        if let Some(why) = crate::engine_exit::memory_reason(&self.label) {
+            return why;
+        }
         let tail = self
             .stderr_tail
             .lock()
@@ -1685,21 +1688,52 @@ pub async fn run_turn(
         )
         .await
     } else if engine.base() == Engine::Codex {
-        super::codex_cli::run_turn_inner(
-            engine,
-            &turn,
-            model.as_deref(),
-            &workspace,
-            &messages,
-            session_id.as_deref(),
-            goal_text.as_deref(),
-            fresh_session,
-            &on_event,
-            state,
-            &mcp_snapshot,
-            ask_url.as_deref(),
-        )
-        .await
+        let mut messages = messages;
+        let mut fresh = fresh_session;
+        let mut resumed = false;
+        loop {
+            let res = super::codex_cli::run_turn_inner(
+                engine,
+                &turn,
+                model.as_deref(),
+                &workspace,
+                &messages,
+                session_id.as_deref(),
+                goal_text.as_deref(),
+                fresh,
+                &on_event,
+                state,
+                &mcp_snapshot,
+                ask_url.as_deref(),
+            )
+            .await;
+            // killed mid-turn (usually out of memory): its thread is on disk,
+            // so carry on there, once per turn
+            let Err(why) = &res else { break res };
+            if resumed || !turn.engine_died.swap(false, Ordering::Relaxed) {
+                break res;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if turn.stop.load(Ordering::Relaxed) {
+                let _ = on_event.send(WorkAgentEvent::Done { stopped: true });
+                break Ok(());
+            }
+            if !crate::engine_exit::enough_memory_to_resume() {
+                break res;
+            }
+            resumed = true;
+            let why = why.split(" Close apps").next().unwrap_or(why).trim_end_matches(" Send a message to continue.");
+            let text = crate::engine_exit::note(&format!("{why}\nResuming automatically (once)…"));
+            let _ = on_event.send(WorkAgentEvent::TurnNote { text });
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: crate::engine_exit::RESUME_PROMPT.into(),
+                images: None,
+                tool_calls: None,
+                tool_name: None,
+            });
+            fresh = false;
+        }
     } else {
         run_turn_inner(
             engine,
@@ -1719,6 +1753,10 @@ pub async fn run_turn(
         .await
     };
     if let Err(message) = res {
+        // the window's error box is gone in seconds: keep the reason in the chat
+        if !turn.stop.load(Ordering::Relaxed) {
+            let _ = on_event.send(WorkAgentEvent::TurnNote { text: crate::engine_exit::note(&message) });
+        }
         let _ = on_event.send(WorkAgentEvent::Error { message });
     }
 }

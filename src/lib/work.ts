@@ -519,6 +519,7 @@ export type WorkAgentEvent =
   | { type: "model"; model: string }
   | { type: "roundend"; gen_ms: number; gen_tps: number | null; gen_cost?: number | null }
   | { type: "displaynote"; text: string }
+  | { type: "turnnote"; text: string }
   | { type: "assistantimage"; data_url: string; caption?: string | null; filename?: string | null }
   | { type: "queuedrained"; ids: string[]; messages: ChatMsg[] }
   // server: a message entered the turn's queue (any window or session) /

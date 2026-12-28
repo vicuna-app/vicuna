@@ -897,6 +897,15 @@ fn deliver_recorded(steers: &mut Vec<Steer>, between_tools: bool, turn: &TurnSta
     true
 }
 
+/// The app-server went away mid-turn: why, and mark the turn resumable.
+async fn died(engine: Engine, server: &mut Server, turn: &TurnState) -> String {
+    turn.engine_died.store(true, Ordering::Relaxed);
+    match crate::engine_exit::reason("Codex", &mut server.child).await {
+        Some(why) => why,
+        None => acp::friendly_prompt_error(engine, server.exited_message("codex app-server exited unexpectedly")),
+    }
+}
+
 /// turn/start, stream until turn/completed; queued messages run as further
 /// turns on the same thread.
 async fn run_turns(
@@ -940,13 +949,19 @@ async fn run_turns(
                         }
                     }
                     Ok(Err(e)) => return Err(acp::friendly_prompt_error(engine, format!("Codex rejected the turn: {e}"))),
-                    Err(_) => return Err(acp::friendly_prompt_error(engine, server.exited_message("codex app-server exited"))),
+                    Err(_) => {
+                        if stop.load(Ordering::Relaxed) { return Ok(()); }
+                        return Err(died(engine, server, turn).await);
+                    }
                 }
             }
             msg = server.events.recv() => {
                 let Some(msg) = msg else {
                     if stop.load(Ordering::Relaxed) { return Ok(()); }
-                    return Err(acp::friendly_prompt_error(engine, server.exited_message("codex app-server exited unexpectedly")));
+                    // already in the conversation: shown, and not sent again
+                    deliver_recorded(&mut steers, true, turn, on_event, &mut clock);
+                    if let Ok(mut h) = turn.handed_over.lock() { h.clear(); }
+                    return Err(died(engine, server, turn).await);
                 };
                 let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);

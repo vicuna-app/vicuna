@@ -7779,6 +7779,16 @@
           }
           break;
         }
+        case "turnnote": {
+          // about the turn itself: never inside the tool card it interrupted
+          flushNow();
+          const open = pendingHead && pendingHead.name !== "ask" && pendingHead.name !== "say";
+          pendingHead = null;
+          appendContent((open ? formatToolCallTail("(interrupted)") : "") + ev.text);
+          scrollIfOpen();
+          saveSoon();
+          break;
+        }
         case "displaynote":
           appendContent(formatDisplayNote(ev.text, !!pendingHead && pendingHead.name !== "ask" && pendingHead.name !== "say"));
           scrollIfOpen();
