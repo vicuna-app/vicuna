@@ -384,7 +384,8 @@ impl McpSnapshot {
                 entries.sort_unstable();
                 entries
             };
-            (&s.id, &s.transport, &s.command, &s.url, ordered(&s.env), ordered(&s.headers), &s.oauth)
+            let program = s.command.as_ref().and_then(|c| c.first()).and_then(|c| program_stamp(c));
+            (&s.id, &s.transport, &s.command, program, &s.url, ordered(&s.env), ordered(&s.headers), &s.oauth)
         }).collect();
         let encoded = serde_json::to_vec(&configs).expect("MCP server configs serialize");
         format!("{:x}", Sha256::digest(encoded))
@@ -403,6 +404,19 @@ impl McpSnapshot {
             }
         }
     }
+}
+
+/// Size and modification time of an MCP server's program. A plugin upgrade
+/// replaces the file at the same path, and a warm agent process would keep its
+/// old MCP child running: a changed stamp makes the next turn start a new one.
+fn program_stamp(program: &str) -> Option<(u64, u128)> {
+    let path = Path::new(program);
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((meta.len(), modified.as_nanos()))
 }
 
 /// One MCP server Vicuna would hand to opencode.
@@ -2411,6 +2425,25 @@ mod tests {
         let d = crate::agy::descendants_of(10, &pairs);
         assert_eq!(d, [11, 12, 13].into_iter().collect());
         assert!(crate::agy::descendants_of(99, &pairs).is_empty());
+    }
+
+    #[test]
+    fn upgraded_mcp_program_changes_the_process_scope() {
+        let dir = std::env::temp_dir().join(format!("vicuna-mcp-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("server-bin");
+        std::fs::write(&bin, b"v1").unwrap();
+        let server: crate::mcp::McpServerConfig = serde_json::from_value(json!({
+            "id": "image-edit-studio", "name": "image-edit-studio", "transport": "stdio", "command": [bin]
+        }))
+        .unwrap();
+        let snap = McpSnapshot { servers: vec![server], ..Default::default() };
+        let before = snap.scope();
+        assert_eq!(before, snap.scope(), "an unchanged program keeps the warm process");
+        // same path, new file: what a plugin upgrade does
+        std::fs::write(&bin, b"v2 bytes").unwrap();
+        assert_ne!(before, snap.scope());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
